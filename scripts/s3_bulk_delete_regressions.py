@@ -64,6 +64,7 @@ class Requests(Session):
         self.pending_read = None
         self.delete_http_status = None
         self.delete_entries = None
+        self.delete_acknowledgments = []
 
     def record_response(self, operation, response, code=None):
         if operation == "delete_objects":
@@ -157,6 +158,7 @@ def delete_once(session, bucket, objects):
     retained = [{k: row[k] for k in ("Key", "VersionId", "Code") if k in row} for row in errors]
     acknowledgments = [{k: row[k] for k in ("Key", "VersionId", "DeleteMarker", "DeleteMarkerVersionId") if k in row}
                        for row in deleted]
+    session.delete_acknowledgments = acknowledgments
     session.delete_entries = {"deleted_count": len(deleted), "error_count": len(errors), "complete": complete}
     session.emit(kind="delete_response", requested_entries=len(objects),
                  distinct_keys=len({obj["Key"] for obj in objects}), errors=retained,
@@ -165,7 +167,7 @@ def delete_once(session, bucket, objects):
     return retained
 
 
-def listed(session, bucket, versions=False, prefix="", stats=None):
+def listed(session, bucket, versions=False, prefix="", stats=None, *, distinguish_markers=False):
     result, seen, objects_seen, pagination = [], set(), set(), {}
     while True:
         operation = "list_object_versions" if versions else "list_objects_v2"
@@ -179,8 +181,13 @@ def listed(session, bucket, versions=False, prefix="", stats=None):
                     and isinstance(row.get("Key"), str)
                     and (not versions or isinstance(row.get("VersionId"), str) and row["VersionId"])
                     for row in page), "InvalidListResponse")
-            rows.extend({"Key": row["Key"], **({"VersionId": row["VersionId"]} if versions else {})}
-                        for row in page)
+            for row in page:
+                entry = {"Key": row["Key"]}
+                if versions:
+                    entry["VersionId"] = row["VersionId"]
+                    if distinguish_markers:
+                        entry["DeleteMarker"] = field == "DeleteMarkers"
+                rows.append(entry)
         identities = [(row["Key"], row.get("VersionId")) for row in rows]
         require(len(set(identities)) == len(identities) and not objects_seen.intersection(identities),
                 "DuplicateListEntry")
@@ -199,6 +206,30 @@ def listed(session, bucket, versions=False, prefix="", stats=None):
         token = tuple(sorted(pagination.items()))
         require(rows and isinstance(marker, str) and marker and token not in seen, "InvalidListPagination")
         seen.add(token)
+
+
+def duplicate_marker_view(session, bucket, key, acknowledgments, mode, allow_null_replacement=False):
+    receipts = [row for row in acknowledgments if row["Key"] == key]
+    require(receipts, "MissingDeleteMarkerReceipt")
+    reported = set()
+    for receipt in receipts:
+        marker_id = receipt.get("DeleteMarkerVersionId")
+        require(receipt.get("DeleteMarker") is True and isinstance(marker_id, str) and marker_id
+                and (marker_id == "null") == (mode == "suspended"), "InvalidDeleteMarkerReceipt")
+        reported.add(marker_id)
+    versions = listed(session, bucket, versions=True, prefix=key, distinguish_markers=True)
+    markers = {row["VersionId"] for row in versions if row["Key"] == key and row["DeleteMarker"]}
+    missing = reported - markers
+    outcome = "listed" if not missing else "missing"
+    if missing == {"null"} and allow_null_replacement and any(
+            row["Key"] == key and row["VersionId"] == "null" and not row["DeleteMarker"] for row in versions):
+        # A concurrent PUT can occupy the same null-version slot. The final
+        # data version is consistent with replacement, without proving that
+        # the marker was ever visible to this observer.
+        outcome = "null_data_after_overlap"
+    return {"endpoint": session.endpoint, "outcome": outcome, "receipt_count": len(receipts),
+            "reported_marker_ids": sorted(reported), "listed_marker_ids": sorted(markers),
+            "unlisted_marker_ids": sorted(missing)}
 
 
 def read_exact(session, bucket, key, payload, version=None):
@@ -553,6 +584,11 @@ def run_case(case_id, mode, count, endpoints, directory, workers=32, factory=Non
             transition("verify")
         try:
             hot_views = []
+            marker_views = None
+            if mode != "off" and case_id in ("S3C-214", "S3C-1307") and observation["logical_outcome"] == "acknowledged":
+                marker_views = result["duplicate_marker_views"] = []
+            allow_null_replacement = (mode == "suspended" and case_id == "S3C-1307"
+                                      and result["load_overlap"]["successful_requests"] > 0)
             verify_absence = True
             if observed:
                 observation_deadline = delete_start + observation_budget
@@ -580,6 +616,9 @@ def run_case(case_id, mode, count, endpoints, directory, workers=32, factory=Non
                     visibility["rounds"].append(views)
             for endpoint in endpoints:
                 check = session(endpoint, phase, request_budget)
+                if marker_views is not None:
+                    marker_views.append(duplicate_marker_view(check, bucket, keys[0], deletion.delete_acknowledgments,
+                                                              mode, allow_null_replacement))
                 if case_id == "S3C-1307":
                     remaining = listed(check, bucket, prefix="target/")
                     require(all(row["Key"] == keys[0] for row in remaining), "UnrelatedKeysNotDeleted")
@@ -596,6 +635,8 @@ def run_case(case_id, mode, count, endpoints, directory, workers=32, factory=Non
                 read_exact(check, bucket, CONTROL, PAYLOAD)
                 for key, version in history.items():
                     read_exact(check, bucket, key, PAYLOAD, version)
+            if marker_views is not None:
+                require(all(view["outcome"] != "missing" for view in marker_views), "UnlistedDeleteMarkerVersion")
             require(len(set(hot_views)) <= 1, "ReplicaViewMismatch")
         except Exception as exc:
             failed(exc, phase)
