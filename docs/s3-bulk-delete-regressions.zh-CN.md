@@ -62,6 +62,15 @@ python3 scripts/s3_bulk_delete_regressions.py --endpoint "$S3_ENDPOINT" \
 
 The topology entry point accepts `--bulk-delete-profile`, `--bulk-delete-key-shape` and `--bulk-delete-key-bytes` for S3C-213 and S3C-1306. The standalone runner also accepts `--mode off|on|suspended` (repeatable). Each run creates new receipt-owned buckets. Supply a new results directory even when repeating the same settings.
 
+When selecting only S3C-1307, use `--batch-sizes` to exercise one or more distinct-key counts. This example runs the enabled-versioning fixture separately at 32 and 128 keys.
+
+```bash
+python3 scripts/s3_bulk_delete_regressions.py --endpoint "$S3_ENDPOINT" \
+  --case S3C-1307 --mode on --batch-sizes 32,128 --result-dir "$results/write-sizes"
+```
+
+The default S3C-1307 run uses 128 distinct keys. Each request repeats the hot key 16 times, so the maximum is 985 distinct keys for 1,000 request entries. In a multi-case run, explicit sizes apply to S3C-213 and the other cases keep their usual counts. `summary.json` records the explicit sizes and the actual planned case counts. Per-case results include the observed seed inventory and the number of entries in the delete request.
+
 每个子场景保留 `result.json`、`s3-events.jsonl` 和 `bucket.s3.json`。结果包含第一失败阶段、后续失败列表、各阶段耗时、请求 ID、SDK 重试次数、各阶段 HTTP 503 响应数、逐对象错误条目、内容校验和清理结果。`summary.json` 和中文 `summary.md` 汇总全部计划子场景及未执行项。结果目录必须全新，禁止用后续运行覆盖原始证据。
 
 ## 本地验证范围
