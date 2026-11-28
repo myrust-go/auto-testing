@@ -154,12 +154,14 @@ class VersionedS3:
                 self.cleanup_failures += 1
             response = {"Deleted": [], "Errors": [], "ResponseMetadata": {
                 "HTTPStatusCode": 200, "RequestId": "bulk-request", "RetryAttempts": 0}}
+            marker_versions = {}
             for index, obj in enumerate(objects):
                 key = obj["Key"]
                 if failed and (explicit or index == 0):
                     code = "AccessDenied" if self.mutation == "cleanup-blocked" else "ServiceUnavailable"
                     response["Errors"].append({**obj, "Code": code})
                     continue
+                acknowledged = dict(obj)
                 if explicit:
                     self.versions[key] = [row for row in self.versions.get(key, []) if row[0] != obj["VersionId"]]
                 elif self.mutation in ("residue", "hidden-residue") and index == 0:
@@ -167,8 +169,16 @@ class VersionedS3:
                 elif self.status == "off" or self.mutation == "lost-history":
                     self.versions[key] = []
                 else:
-                    self.append(key, b"", marker=True)
-                response["Deleted"].append(dict(obj))
+                    if key in marker_versions and self.mutation == "phantom-marker-ids" and self.status == "on":
+                        marker_version = f"uncommitted-{index}"
+                    elif key in marker_versions and self.mutation == "coalesced-marker-ids":
+                        marker_version = marker_versions[key]
+                    else:
+                        marker_version = self.append(key, b"", marker=True)
+                    marker_versions.setdefault(key, marker_version)
+                    if self.mutation != "missing-marker-fields":
+                        acknowledged.update(DeleteMarker=True, DeleteMarkerVersionId=marker_version)
+                response["Deleted"].append(acknowledged)
             if not explicit and self.mutation in ("missing-ack", "incomplete-object-error"):
                 response["Deleted"].pop()
             return response
@@ -222,6 +232,57 @@ class BulkDeleteTests(unittest.TestCase):
                         batches = [row for operation, row in fake.calls if operation == "delete"]
                         self.assertEqual(Counter(row["Key"] for row in batches[0])["target/0000"], 16)
                         self.assertEqual(result["requested_entries"], 20)
+
+    def test_duplicate_cases_reject_all_phantom_marker_receipts_after_a_successful_delete(self):
+        for case_id in ("S3C-214", "S3C-1307"):
+            with self.subTest(case_id=case_id):
+                result, _, _ = self.run_probe(case_id, "on", "phantom-marker-ids")
+                self.assertEqual(result["verdict"], "FAIL", result)
+                self.assertEqual(result["error_code"], "UnlistedDeleteMarkerVersion")
+                self.assertEqual(result["delete_error_entries"], 0)
+                self.assertEqual(result["cleanup"], "PASS")
+                for view in result["duplicate_marker_views"]:
+                    self.assertEqual(view["receipt_count"], 16)
+                    self.assertEqual(len(view["listed_marker_ids"]), 1)
+                    self.assertEqual(len(view["unlisted_marker_ids"]), 15)
+
+    def test_duplicate_receipts_may_share_one_committed_marker_but_must_include_metadata(self):
+        result, _, _ = self.run_probe("S3C-214", "on", "coalesced-marker-ids")
+        self.assertEqual(result["verdict"], "PASS", result)
+        for view in result["duplicate_marker_views"]:
+            self.assertEqual(view["receipt_count"], 16)
+            self.assertEqual(view["reported_marker_ids"], view["listed_marker_ids"])
+            self.assertEqual(len(view["listed_marker_ids"]), 1)
+        missing, _, _ = self.run_probe("S3C-214", "on", "missing-marker-fields")
+        self.assertEqual(missing["verdict"], "FAIL", missing)
+        self.assertEqual(missing["error_code"], "InvalidDeleteMarkerReceipt")
+
+    def test_duplicate_marker_lookup_requires_the_exact_key_and_marker_type(self):
+        key = "target/hot"
+        session = Mock()
+        session.call.return_value = {
+            "IsTruncated": False,
+            "Versions": [{"Key": key, "VersionId": "receipt"}],
+            "DeleteMarkers": [{"Key": key + "-sibling", "VersionId": "receipt"}],
+        }
+        receipts = [{"Key": key, "DeleteMarker": True, "DeleteMarkerVersionId": "receipt"}]
+        view = probe.duplicate_marker_view(session, "bucket", key, receipts, "on")
+        self.assertEqual(view["outcome"], "missing")
+        self.assertEqual(view["unlisted_marker_ids"], ["receipt"])
+
+    def test_concurrent_suspended_put_can_replace_the_null_marker_but_not_remove_the_null_slot(self):
+        key = "target/hot"
+        session = Mock()
+        session.call.return_value = {"IsTruncated": False, "Versions": [{"Key": key, "VersionId": "null"}]}
+        receipts = [{"Key": key, "DeleteMarker": True, "DeleteMarkerVersionId": "null"}] * 16
+        view = probe.duplicate_marker_view(session, "bucket", key, receipts, "suspended")
+        self.assertEqual(view["outcome"], "missing")
+        view = probe.duplicate_marker_view(session, "bucket", key, receipts, "suspended", allow_null_replacement=True)
+        self.assertEqual(view["outcome"], "null_data_after_overlap")
+        self.assertEqual(view["unlisted_marker_ids"], ["null"])
+        session.call.return_value = {"IsTruncated": False, "Versions": [{"Key": key, "VersionId": "history"}]}
+        view = probe.duplicate_marker_view(session, "bucket", key, receipts, "suspended", allow_null_replacement=True)
+        self.assertEqual(view["outcome"], "missing")
 
     def test_http200_object_error_is_a_failure_even_when_cleanup_succeeds(self):
         result, fake, _ = self.run_probe(mutation="object-error")
