@@ -647,6 +647,73 @@ class BulkDeleteTests(unittest.TestCase):
         self.assertEqual(runner.call_args.kwargs["key_bytes"], 512)
         self.assertEqual(runner.call_args.kwargs["observation_budget"], 90)
 
+    def test_cli_s3c1307_runs_each_explicit_size_and_records_observed_counts(self):
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        directory = self.root / "write-sizes"
+        fixtures = []
+        run_case = probe.run_case
+
+        def run_with_fixture(*args, **kwargs):
+            fake = VersionedS3()
+            fixtures.append(fake)
+            return run_case(*args, **kwargs, factory=lambda _: fake)
+
+        with patch.object(probe, "credentials"), patch.object(probe, "run_case", side_effect=run_with_fixture), \
+                patch("sys.stdout", new_callable=io.StringIO):
+            code = probe.main(["--endpoint", "http://node1.invalid", "--endpoint", "http://node2.invalid",
+                               "--case", "S3C-1307", "--mode", "on", "--batch-sizes", "32,7",
+                               "--workers", "2", "--result-dir", str(directory)])
+        self.assertEqual(code, 0)
+        summary = json.loads((directory / "summary.json").read_text())
+        self.assertEqual(summary["requested_batch_sizes"], [32, 7])
+        self.assertEqual([row["batch_size"] for row in summary["planned_cases"]], [32, 7])
+        self.assertEqual(len(summary["results"]), 2)
+        self.assertEqual(len(fixtures), 2)
+        for count, row, fake in zip([32, 7], summary["results"], fixtures):
+            self.assertTrue((directory / f"S3C-1307-on-{count}" / "result.json").exists())
+            self.assertEqual(row["batch_size"], count)
+            self.assertEqual(row["distinct_keys"], count)
+            self.assertEqual([view["visible"] for view in row["seed_inventory"]["views"]], [count, count])
+            first_delete = next(batch for operation, batch in fake.calls if operation == "delete")
+            keys = Counter(item["Key"] for item in first_delete)
+            self.assertEqual(len(keys), count)
+            self.assertEqual(keys["target/0000"], 16)
+            self.assertEqual(row["requested_entries"], len(first_delete))
+            self.assertEqual(len(first_delete), count + 15)
+
+    def test_cli_keeps_defaults_and_fixed_counts_in_multi_group_runs(self):
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        for name, selection, requested, expected in [
+            ("defaults", ["--case", "S3C-1307"], None, [("S3C-1307", 128)]),
+            ("mixed", ["--batch-sizes", "32,1000"], [32, 1000],
+             [("S3C-213", 32), ("S3C-213", 1000), ("S3C-214", 32), ("S3C-1306", 1000), ("S3C-1307", 128)]),
+        ]:
+            with self.subTest(selection=selection):
+                directory = self.root / name
+                with patch.object(probe, "credentials"), patch.object(probe, "run_case", return_value={
+                        "verdict": "PASS", "cleanup": "PASS"}) as runner, \
+                        patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    code = probe.main(["--endpoint", "http://node.invalid", "--mode", "on",
+                                       "--result-dir", str(directory), *selection])
+                self.assertEqual(code, 0)
+                self.assertEqual([(call.args[0], call.args[2]) for call in runner.call_args_list], expected)
+                summary = json.loads((directory / "summary.json").read_text())
+                self.assertEqual(summary["requested_batch_sizes"], requested)
+                self.assertEqual([(row["case_id"], row["batch_size"]) for row in summary["planned_cases"]], expected)
+                self.assertEqual("S3C-1307 (128)" in stderr.getvalue(), bool(requested))
+
+    def test_cli_rejects_s3c1307_sizes_that_cannot_fit_one_delete_request(self):
+        directory = self.root / "too-many-entries"
+        with patch.object(probe, "run_case") as runner, patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            with self.assertRaises(SystemExit) as error:
+                probe.main(["--endpoint", "http://node.invalid", "--result-dir", str(directory),
+                            "--case", "S3C-1307", "--batch-sizes", "32,986"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("at most 985 distinct keys", stderr.getvalue())
+        runner.assert_not_called()
+        self.assertFalse(directory.exists())
+        self.assertEqual(probe.plan(["S3C-1307"], [985], ["on"]), [("S3C-1307", "on", 985)])
+
     def test_invalid_options_do_not_create_artifacts_or_contact_a_server(self):
         invalid = [["--endpoint", "http://user:secret@node.invalid"],
                    ["--endpoint", "ftp://node.invalid"], ["--endpoint", "http://node.invalid", "--workers", "0"],
