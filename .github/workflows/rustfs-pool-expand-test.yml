@@ -44,6 +44,10 @@ on:
         description: 'Run the pool decommission step (3-pool topology only)'
         type: boolean
         default: true
+      hot_reload:
+        description: 'Use zero-downtime pool maintenance & live hot-reload (--hot-reload) instead of cold restarts'
+        type: boolean
+        default: false
       pool_timeout_minutes:
         description: 'Wall-clock budget (minutes) for the whole pool run: fill + rebalance wait + decommission'
         required: false
@@ -293,6 +297,9 @@ jobs:
           # pools; passing it without step 9 selected would run step 10
           # against a topology where nothing was removed.
           case ",${STEPS}," in *,9,*) ARGS+=(--finalize-decommission) ;; esac
+          if [ "${{ inputs.hot_reload == true }}" = "true" ]; then
+            ARGS+=(--hot-reload)
+          fi
           if [ -n "${{ inputs.package_url }}" ]; then
             ARGS+=(--package-url "${{ inputs.package_url }}")
           elif [ -n "${{ inputs.rustfs_version }}" ]; then
@@ -486,6 +493,7 @@ jobs:
             echo "- Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             echo "- Trigger: ${{ github.event_name }}"
             echo "- Package: ${PACKAGE_SOURCE}"
+            echo "- Hot-reload mode: ${{ inputs.hot_reload == true }}"
             echo "- Warp concurrent: ${{ inputs.warp_concurrent || '32' }}"
             echo "- Test Step Outcome: ${{ steps.pool_test.outcome }}"
             echo ""

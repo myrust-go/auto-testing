@@ -15,7 +15,16 @@ def pool_case_ids() -> tuple[str, ...]:
     modules = [module for module in catalog["modules"] if module["id"] == "pool-lifecycle"]
     if len(modules) != 1:
         raise ValueError("canonical pool module is missing or duplicated")
-    return tuple(case["id"] for case in modules[0]["cases"])
+    local_modules = [
+        module
+        for module in catalog.get("local_modules", [])
+        if module["id"] == "pool-hot-reload-regressions"
+    ]
+    return tuple(
+        case["id"]
+        for module in modules + local_modules
+        for case in module["cases"]
+    )
 
 
 POOL_CASE_IDS = pool_case_ids()
