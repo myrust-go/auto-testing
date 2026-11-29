@@ -147,7 +147,7 @@ existing/surviving nodes preserve their original `MainPID` across every
 expansion and decommission removal.
 
 In addition, `validation-cases.json` and `scripts/validation_pool/pool_behavior.py`
-register three canonical regression cases under `pool-lifecycle`:
+register three canonical regression cases under local module `pool-hot-reload-regressions`:
 
 - `pool.hot-reload-expand`: 4-phase zero-downtime pool expansion with PID preservation and post-expansion read/write verification.
 - `pool.hot-reload-decommission`: Decommission maintenance mode, undrained-removal guard, full drain, zero-downtime removal, and post-retire SHA-256 verification.
