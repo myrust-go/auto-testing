@@ -8919,7 +8919,8 @@
           ],
           "assertions": [
             "EVT-106 executes the existing isolated procedure from rustfs-tier-test.sh.",
-            "The procedure retains its original response assertions, cleanup handling, and failure evidence."
+            "An unreadable webhook queue file stays queued while other events are delivered.",
+            "Restoring file permissions lets the original event replay without a service restart or another write."
           ],
           "probes": {
             "sourceCase": "EVT-106",
