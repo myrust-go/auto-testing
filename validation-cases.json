@@ -306,6 +306,69 @@
             ],
             "case_ids": []
           }
+        },
+        {
+          "id": "pool.hot-reload-expand",
+          "source_status": "implemented",
+          "priority": "P0",
+          "channels": [
+            "admin-api",
+            "s3-api"
+          ],
+          "assertions": [
+            "Cluster enters expand maintenance mode with active configuration locked in memory while S3 reads and writes continue uninterrupted.",
+            "Config check and preflight APIs validate the expanded pool geometry, erasure stripes, disk formats, and peer readiness before reload.",
+            "Exiting maintenance mode with apply=true hot-reloads the expanded topology without restarting the process (PID preserved, generation incremented, pool count expanded) and preserves all existing objects."
+          ],
+          "probes": {},
+          "reuse_candidates": {
+            "suites": [
+              "rustfs_pool_expand.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "pool.hot-reload-decommission",
+          "source_status": "implemented",
+          "priority": "P0",
+          "channels": [
+            "admin-api",
+            "s3-api"
+          ],
+          "assertions": [
+            "After pool decommission completes, entering decommission maintenance mode locks active configuration in memory without interrupting traffic.",
+            "Config check and preflight APIs confirm the drained pool can be safely removed and surviving erasure sets hold quorum.",
+            "Exiting maintenance mode with apply=true hot-reloads the surviving pool topology without restarting the process (PID preserved, retired pool removed, migrated objects checksum-correct)."
+          ],
+          "probes": {},
+          "reuse_candidates": {
+            "suites": [
+              "rustfs_pool_expand.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "pool.hot-reload-negative-guards",
+          "source_status": "implemented",
+          "priority": "P1",
+          "channels": [
+            "admin-api",
+            "s3-api"
+          ],
+          "assertions": [
+            "Config check and preflight reject malformed volume specs, duplicate endpoints, and attempts to remove an active un-decommissioned pool.",
+            "Rebalance start is rejected while pool maintenance mode is active, and reload fails closed on failed preflight without altering live pools.",
+            "Exiting maintenance mode with apply=false unlocks the cluster cleanly while keeping the locked topology and all objects untouched."
+          ],
+          "probes": {},
+          "reuse_candidates": {
+            "suites": [
+              "rustfs_pool_expand.sh"
+            ],
+            "case_ids": []
+          }
         }
       ]
     },

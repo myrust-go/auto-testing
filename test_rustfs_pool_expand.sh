@@ -553,6 +553,109 @@ test_stage_pool_boundaries 3 expand
 test_stage_pool_boundaries 4 expand
 test_stage_pool_boundaries 3 decommission
 test_stage_pool_boundaries 4 decommission
+test_hot_reload_expand_and_decommission_preserve_pid() (
+  reset_endpoint_state
+  ADMIN_ENDPOINT="http://admin.test:9000"
+  resolve_endpoints
+  HOT_RELOAD=1
+  ASSUME_YES=1
+  DRY_RUN=0
+
+  local api_log="${TEST_TMP}/hot-reload-api.log"
+  local stop_log="${TEST_TMP}/hot-reload-stops.log"
+  : > "${api_log}"
+  : > "${stop_log}"
+
+  node_service_main_pid() { printf '4242'; }
+  service_action() { printf '%s %s\n' "$1" "$2" >> "${stop_log}"; }
+  write_rustfs_config() { :; }
+  ensure_volume_dirs() { :; }
+  start_and_wait_nodes() { :; }
+  verify_stage_readiness() { :; }
+  configure_proxy_stage() { :; }
+  verify_pools() { :; }
+  admin_api() {
+    local method="$1" path="$2" query="${3:-}" body="${4:-}"
+    printf '%s %s %s\n' "${method}" "${path}" "${body}" >> "${api_log}"
+    printf '200' > "${ADMIN_API_CODE_FILE}"
+    case "${path}" in
+      /rustfs/admin/v3/pools/maintenance/enter)
+        printf '{"active":true,"configLocked":true,"mode":"expand"}'
+        ;;
+      /rustfs/admin/v3/pools/config/check)
+        printf '{"valid":true,"canExitMaintenance":true}'
+        ;;
+      /rustfs/admin/v3/pools/preflight)
+        printf '{"ready":true,"readyForHotReload":true}'
+        ;;
+      /rustfs/admin/v3/pools/maintenance/exit)
+        printf '{"reloaded":true,"zeroDowntime":true,"newPoolCount":2}'
+        ;;
+      *)
+        printf '{}'
+        ;;
+    esac
+  }
+
+  step5_expand_pool2 >/dev/null
+  assert_eq "0" "$(wc -l < "${stop_log}" | tr -d ' ')" "hot-reload expand must never stop existing nodes"
+  grep -Fq 'POST /rustfs/admin/v3/pools/maintenance/enter' "${api_log}" || fail "missing maintenance/enter call"
+  grep -Fq 'POST /rustfs/admin/v3/pools/config/check' "${api_log}" || fail "missing config/check call"
+  grep -Fq 'POST /rustfs/admin/v3/pools/preflight' "${api_log}" || fail "missing preflight call"
+  grep -Fq 'POST /rustfs/admin/v3/pools/maintenance/exit' "${api_log}" || fail "missing maintenance/exit call"
+
+  : > "${api_log}"
+  hot_reload_transition "decommission" "${VOLUMES_AFTER_DECOMMISSION}" 2 "${NODES[1]} ${NODES[2]}" "" "${NODES[1]} ${NODES[2]}" >/dev/null
+  grep -Fq '"mode":"decommission"' "${api_log}" || fail "decommission hot-reload must pass mode=decommission"
+  assert_eq "0" "$(wc -l < "${stop_log}" | tr -d ' ')" "hot-reload decommission must never restart surviving nodes"
+)
+
+test_hot_reload_preflight_failure_aborts_maintenance() (
+  reset_endpoint_state
+  ADMIN_ENDPOINT="http://admin.test:9000"
+  resolve_endpoints
+  HOT_RELOAD=1
+  DRY_RUN=0
+
+  local api_log="${TEST_TMP}/hot-reload-abort.log"
+  : > "${api_log}"
+
+  node_service_main_pid() { printf '4242'; }
+  write_rustfs_config() { :; }
+  ensure_volume_dirs() { :; }
+  start_and_wait_nodes() { :; }
+  admin_api() {
+    local method="$1" path="$2" query="${3:-}" body="${4:-}"
+    printf '%s %s %s\n' "${method}" "${path}" "${body}" >> "${api_log}"
+    printf '200' > "${ADMIN_API_CODE_FILE}"
+    case "${path}" in
+      /rustfs/admin/v3/pools/maintenance/enter)
+        printf '{"active":true,"configLocked":true}'
+        ;;
+      /rustfs/admin/v3/pools/config/check)
+        printf '{"valid":true,"canExitMaintenance":true}'
+        ;;
+      /rustfs/admin/v3/pools/preflight)
+        printf '{"ready":false,"readyForHotReload":false,"errors":["disk foreign cluster"]}'
+        ;;
+      /rustfs/admin/v3/pools/maintenance/exit)
+        printf '{"reloaded":false,"aborted":true}'
+        ;;
+      *)
+        printf '{}'
+        ;;
+    esac
+  }
+
+  if (hot_reload_transition "expand" "${VOLUMES_2}" 2 "${NODES[0]}" "${NODES[1]}" "${NODES[0]} ${NODES[1]}") >/dev/null 2>&1; then
+    fail "hot_reload_transition must fail when preflight returns readyForHotReload=false"
+  fi
+  grep -Fq 'POST /rustfs/admin/v3/pools/maintenance/exit {"apply":false}' "${api_log}" \
+    || fail "preflight failure must abort maintenance with apply=false"
+)
+
 test_nginx_stage_rendering
 test_warp_error_classification
+test_hot_reload_expand_and_decommission_preserve_pid
+test_hot_reload_preflight_failure_aborts_maintenance
 printf 'PASS: rustfs_pool_expand.sh endpoint and probe tests\n'
