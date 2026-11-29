@@ -1022,9 +1022,14 @@ case_sts_112_utf8_root_secret() {
 
 case_oidc_102_validate_rejects_bad_config() {
   local body='{"provider_id":"bad","enabled":true,"display_name":"bad","config_url":"http://127.0.0.1:1/nope","client_id":"nope","scopes":["openid"]}'
-  local out
-  out="$(admin_api POST /rustfs/admin/v3/oidc/validate "" "${body}")"
-  [ "$(admin_api_code)" != "200" ] || { echo "validate accepted unreachable config_url"; return 1; }
+  local code
+  admin_api POST /rustfs/admin/v3/oidc/validate "" "${body}" >/dev/null
+  code="$(admin_api_code)"
+  if [ "${code}" != "400" ] && [ "${code}" != "403" ]; then
+    assertion_failed=1
+    echo "validate with unreachable config_url returned HTTP ${code} (want 400 or 403)" >&2
+    return 1
+  fi
 }
 
 case_oidc_108_reject_garbage_jwt() {
@@ -1051,12 +1056,27 @@ PY
   assert_aws_denied "expired/garbage web identity token" AccessDenied
 }
 
+remote_rustfs_binary_path() {
+  local node="${NODES[0]}"
+  ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" \
+    'if command -v rustfs >/dev/null 2>&1; then command -v rustfs; elif [ -x /usr/bin/rustfs ]; then echo /usr/bin/rustfs; elif [ -x /usr/local/bin/rustfs ]; then echo /usr/local/bin/rustfs; fi' \
+    2>/dev/null | tr -d '\r' | head -n 1 || true
+}
+
 case_oidc_103_keycloak_live() {
   local script="${RUSTFS_SECURITY_OIDC_LIVE_SCRIPT:-}"
   [ -n "${script}" ] && [ -f "${script}" ] || { echo "oidc_keycloak_live.sh missing (set RUSTFS_SECURITY_OIDC_LIVE_SCRIPT)" >&2; return 1; }
-  local binary
+  local binary remote_bin
   binary="$(command -v rustfs || true)"
-  [ -n "${binary}" ] || { echo "rustfs binary not found on admin host" >&2; return 1; }
+  if [ -z "${binary}" ]; then
+    remote_bin="$(remote_rustfs_binary_path)"
+    [ -n "${remote_bin}" ] || { echo "rustfs binary not found locally or on ${NODES[0]}" >&2; return 1; }
+    binary="${TEST_TMP}/rustfs-oidc-bin"
+    scp -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -P "${SSH_PORT}" \
+      "${SSH_USER}@${NODES[0]}:${remote_bin}" "${binary}" >/dev/null 2>&1 \
+      || { echo "failed to stage ${remote_bin} from ${NODES[0]}" >&2; return 1; }
+    chmod +x "${binary}"
+  fi
   bash "${script}" "${binary}"
 }
 
@@ -1211,10 +1231,16 @@ run_security_cases() {
   run_test OIDC-108 "STS rejects expired/garbage web identity token" case_oidc_108_reject_garbage_jwt
   if [ "${OIDC_LIVE}" -eq 1 ] && [ "${OIDC_RUN}" -eq 0 ]; then
     OIDC_RUN=1
-    if command -v docker >/dev/null 2>&1 && command -v rustfs >/dev/null 2>&1; then
+    local has_rustfs=0
+    if command -v rustfs >/dev/null 2>&1; then
+      has_rustfs=1
+    elif [ "${DRY_RUN}" -eq 0 ] && [ -n "$(remote_rustfs_binary_path)" ]; then
+      has_rustfs=1
+    fi
+    if command -v docker >/dev/null 2>&1 && [ "${has_rustfs}" -eq 1 ]; then
       run_test OIDC-103 "live Keycloak SSO discovery/JWT/STS" case_oidc_103_keycloak_live
     else
-      skip_test OIDC-103 "live Keycloak SSO discovery/JWT/STS (docker/rustfs required)"
+      skip_test OIDC-103 "live Keycloak SSO discovery/JWT/STS (docker and rustfs on runner or ${NODES[0]} required)"
     fi
   else
     skip_test OIDC-103 "live Keycloak SSO discovery/JWT/STS (run once per suite)"

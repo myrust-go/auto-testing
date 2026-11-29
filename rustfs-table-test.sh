@@ -335,9 +335,9 @@ test_tbl102() {
   [ "$(rest_code)" = "200" ] || { echo "enable table bucket HTTP $(rest_code): $(rest_body)"; return 1; }
   REST_OUT="$(signed_rest GET "${REST_PATH}/v1/buckets/${bucket}")"
   [ "$(rest_code)" = "200" ] || { echo "get table bucket HTTP $(rest_code): $(rest_body)"; return 1; }
-  # enabling a table bucket on a missing bucket must fail with a 4xx
+  # enabling a table bucket on a missing bucket must fail with a 4xx (never 5xx)
   REST_OUT="$(signed_rest PUT "${REST_PATH}/v1/buckets/${bucket}-does-not-exist")"
-  case "$(rest_code)" in 4*|5*) : ;; *) echo "enable on missing bucket returned $(rest_code) (want 4xx/5xx)"; return 1 ;; esac
+  case "$(rest_code)" in 4*) : ;; *) echo "enable on missing bucket returned $(rest_code) (want 4xx): $(rest_body)"; return 1 ;; esac
   return 0
 }
 
@@ -421,20 +421,27 @@ test_tbl105() {
   REST_OUT="$(signed_rest POST "${tbl_path}" '{"name":"cas","schema":{"type":"struct","fields":[{"id":1,"name":"id","required":true,"type":"long"}]}}')"
   [ "$(rest_code)" = "200" ] || { echo "table create failed: $(rest_body)"; return 1; }
   echo "tbl105: table created, parsing metadata"
-  local meta_loc token payload
+  local meta_loc token table_uuid payload
   meta_loc="$(printf '%s' "$(rest_body)" | jq -r '.["metadata-location"]')"
   token="$(printf '%s' "$(rest_body)" | jq -r '.["version-token"] // .["config"]["version-token"] // empty')"
-  # first commit with the correct token succeeds
-  payload="$(jq -nc --arg ml "${meta_loc}" --arg tok "${token}" '{
-    identifier: {namespace: [], name: "cas"},
-    requirements: [{type: "assert-table-uuid"}],
-    updates: []
-  }')"
-  # commit with a WRONG version token must conflict (4xx + CommitFailedException/Conflict family)
-  local conflict='{"identifier":{"namespace":[],"name":"cas"},"requirements":[],"updates":[],"version-token":"bogus-token-000"}'
-  REST_OUT="$(signed_rest POST "${tbl_path}/cas" "$conflict")"
+  table_uuid="$(printf '%s' "$(rest_body)" | jq -r '.metadata["table-uuid"] // .["table-uuid"] // empty')"
+  # first commit with the valid requirements / version token must succeed (HTTP 200)
+  payload="$(jq -nc --arg ns "${ns2}" --arg tok "${token}" --arg uuid "${table_uuid}" '
+    {
+      identifier: {namespace: [$ns], name: "cas"},
+      requirements: (if $uuid != "" then [{type: "assert-table-uuid", uuid: $uuid}] else [] end),
+      updates: []
+    }
+    + (if $tok != "" then {"version-token": $tok} else {} end)
+  ')"
+  REST_OUT="$(signed_rest POST "${tbl_path}/cas" "${payload}")"
+  [ "$(rest_code)" = "200" ] || { echo "valid commit failed (HTTP $(rest_code)): $(rest_body)"; return 1; }
+  # commit with a WRONG version token must conflict with 4xx ONLY (never 5xx)
+  local conflict
+  conflict="$(jq -nc --arg ns "${ns2}" '{identifier:{namespace:[$ns],name:"cas"},requirements:[],updates:[],"version-token":"bogus-token-000"}')"
+  REST_OUT="$(signed_rest POST "${tbl_path}/cas" "${conflict}")"
   case "$(rest_code)" in
-    4*|5*) printf '%s' "$(rest_body)" | grep -qiE 'commit|conflict|token|version' || { echo "conflict body unclear: $(rest_body)"; return 1; } ;;
+    4*) printf '%s' "$(rest_body)" | grep -qiE 'commit|conflict|token|version' || { echo "conflict body unclear: $(rest_body)"; return 1; } ;;
     *) echo "commit with bogus token returned $(rest_code) (want 4xx): $(rest_body)"; return 1 ;;
   esac
   REST_OUT="$(signed_rest DELETE "${tbl_path}/cas")"; REST_OUT="$(signed_rest DELETE "${ns_path}/${ns2}")"
@@ -448,10 +455,10 @@ test_tbl106() {
   printf '%s' "$(rest_body)" | jq -e '.version != null or (has("overrides"))' >/dev/null || { echo "config body malformed: $(rest_body)"; return 1; }
   REST_OUT="$(signed_rest GET "${COMPAT_PATH}/v1/config")"
   [ "$(rest_code)" = "200" ] || { echo "compat config HTTP $(rest_code): $(rest_body)"; return 1; }
-  # unauthenticated request must be rejected
+  # unauthenticated request must be rejected with 4xx ONLY (never 5xx)
   local code
   code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 "${API_ENDPOINT}${REST_PATH}/v1/config")"
-  case "${code}" in 4*|5*) : ;; *) echo "unauthenticated config returned ${code} (want 4xx)"; return 1 ;; esac
+  case "${code}" in 4*) : ;; *) echo "unauthenticated config returned ${code} (want 4xx)"; return 1 ;; esac
   return 0
 }
 
@@ -466,9 +473,18 @@ test_tbl107() {
 }
 
 # ==================== Main ====================
+ENV_SETUP_STARTED=0
+on_table_exit() {
+  cleanup_all || true
+  if [ "${DRY_RUN}" -eq 0 ] && [ "${ENV_SETUP_STARTED}" -eq 1 ]; then
+    teardown_environment || true
+  fi
+  rm -rf "${TEST_TMP:-}"
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   TEST_TMP="$(mktemp -d /tmp/rustfs-table-test.XXXXXX)"
-  trap 'cleanup_all; rm -rf "${TEST_TMP}"' EXIT
+  trap on_table_exit EXIT
   if [ -n "${LOG_FILE}" ]; then
     mkdir -p "$(dirname "${LOG_FILE}")"
     exec > >(tee -a "${LOG_FILE}") 2>&1
@@ -477,7 +493,10 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   log "S3 Tables (Iceberg REST Catalog) suite"
   log "endpoint=${API_ENDPOINT} rest=${REST_PATH} bucket-prefix=${TEST_BUCKET_PREFIX}"
   if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then validation_prepare; fi
-  [ "${DRY_RUN}" -eq 0 ] && setup_environment
+  if [ "${DRY_RUN}" -eq 0 ]; then
+    ENV_SETUP_STARTED=1
+    setup_environment
+  fi
   if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
     VALIDATION_BINARY_SHA256="$(remote "${NODES[0]}" "sha256sum /usr/bin/rustfs" | awk '{print $1}')"
     [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installed binary SHA-256 unavailable"
