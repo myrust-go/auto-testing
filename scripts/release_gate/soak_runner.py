@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import functools
 import hashlib
@@ -333,6 +334,7 @@ class StdlibSigV4S3Client:
         with self._rr_lock:
             pools = list(self._all_pools)
             self._all_pools.clear()
+            self._tls = threading.local()
         for pool in pools:
             for conn in list(pool.values()):
                 try:
@@ -2542,14 +2544,11 @@ class SoakRunner:
                     except Exception as exc:
                         self.ledger.record_op_error("put_small", exc)
 
-            threads = [
-                threading.Thread(target=_seeder, daemon=True)
-                for _ in range(min(self.cfg.concurrency, 16))
-            ]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
+            worker_count = min(self.cfg.concurrency, 16)
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                futures = [pool.submit(_seeder) for _ in range(worker_count)]
+                for future in futures:
+                    future.result()
 
         self._op_list_objects_v2(bucket)
 
@@ -2990,14 +2989,11 @@ class SoakRunner:
                             write_errors += 1
                         self.ledger.record_op_error("put_medium", exc)
 
-            writers = [
-                threading.Thread(target=_wave_writer, daemon=True)
-                for _ in range(min(self.cfg.concurrency, 16))
-            ]
-            for w in writers:
-                w.start()
-            for w in writers:
-                w.join()
+            worker_count = min(self.cfg.concurrency, 16)
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                futures = [pool.submit(_wave_writer) for _ in range(worker_count)]
+                for future in futures:
+                    future.result()
 
             logical_bytes = len(wave_keys) * self.cfg.reclaim_wave_object_bytes
             after_write_used = self.collector.measure_cluster_used_bytes()
@@ -3097,6 +3093,13 @@ class SoakRunner:
     # ---- Full Execution Lifecycle ----
 
     def run(self) -> Dict[str, Any]:
+        try:
+            return self._run()
+        finally:
+            if hasattr(self.s3, "close"):
+                self.s3.close()
+
+    def _run(self) -> Dict[str, Any]:
         self._session_start_mono = time.monotonic()
         total_target_secs = self.cfg.duration_hours * 3600.0
         remaining_secs = max(0.0, total_target_secs - self.ledger.elapsed_prior_secs)
@@ -3123,9 +3126,6 @@ class SoakRunner:
             )
             for wid in range(self.cfg.concurrency)
         ]
-        for t in workers:
-            t.start()
-
         next_sample_mono = time.monotonic() + self.cfg.sample_interval_secs
         next_ckpt_mono = time.monotonic() + self.cfg.checkpoint_interval_secs
         reclaim_period_secs = max(1.0, self.cfg.reclaim_wave_hours * 3600.0)
@@ -3134,7 +3134,11 @@ class SoakRunner:
         next_chaos_mono = time.monotonic() + chaos_period_secs
         chaos_cycle = len(self.ledger.chaos_events)
 
+        started_workers = []
         try:
+            for worker in workers:
+                worker.start()
+                started_workers.append(worker)
             while not self._stop_event.is_set() and time.monotonic() < deadline_mono:
                 now_mono = time.monotonic()
                 if now_mono >= next_sample_mono:
@@ -3178,8 +3182,8 @@ class SoakRunner:
                 self._stop_event.wait(timeout=wait_for)
         finally:
             self.request_stop()
-            for t in workers:
-                t.join(timeout=10.0)
+            for worker in started_workers:
+                worker.join()
 
         # Execute terminal space-reclamation wave if none ran yet and configured
         if (
@@ -3214,8 +3218,6 @@ class SoakRunner:
             json.dumps(verdict, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
         self.report_path.write_text(render_soak_report_markdown(verdict), encoding="utf-8")
-        if hasattr(self.s3, "close"):
-            self.s3.close()
         return verdict
 
 

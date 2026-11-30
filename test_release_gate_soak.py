@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple
@@ -618,6 +619,31 @@ class ReleaseGateSoakTests(unittest.TestCase):
         self.assertGreaterEqual(verdict["reclamation_waves"][0]["reclaim_ratio"], 0.85)
         self.assertTrue((out_dir / "soak-verdict.json").is_file())
         self.assertTrue((out_dir / "soak-report.md").is_file())
+
+    def test_report_error_closes_pooled_connections_from_all_threads(self) -> None:
+        cfg = self._fast_config(
+            self.root / "report-error",
+            duration_hours=0,
+            pagination_seed_count=12,
+            run_reclaim_wave_at_end=False,
+        )
+        runner = sr.SoakRunner(cfg, telemetry_collector=FakeClusterTelemetryCollector(self.s3_state))
+        self.addCleanup(runner.s3.close)
+        connections = []
+
+        def fail_report(_verdict):
+            for pool in runner.s3._all_pools:
+                connections.extend(pool.values())
+            self.assertGreaterEqual(len(connections), 2)
+            self.assertTrue(all(conn.sock is not None for conn in connections))
+            raise OSError("cannot write report")
+
+        with patch.object(sr, "render_soak_report_markdown", side_effect=fail_report):
+            with self.assertRaisesRegex(OSError, "cannot write report"):
+                runner.run()
+
+        self.assertTrue(all(conn.sock is None for conn in connections))
+        self.assertFalse(runner.s3._all_pools)
 
     def test_02_single_bit_flip_on_get_triggers_p0_data_corruption_fail(self) -> None:
         out_dir = self.root / "soak-corrupt-get"

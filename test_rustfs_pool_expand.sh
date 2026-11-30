@@ -281,6 +281,8 @@ test_stage_pool_boundaries() (
       expected_count=$((node_count - 1))
       first_pool=2
       step9_decommission > "${fixture}/stage.log"
+      grep -Fq 'verify probe object SHA-256 checksums (step9-decommission-finalized)' "${fixture}/stage.log" \
+        || fail "finalized decommission must verify object integrity"
       ;;
     *) fail "unknown topology test stage: ${stage}" ;;
   esac
@@ -656,6 +658,7 @@ test_hot_reload_expand_and_decommission_preserve_pid() (
   verify_stage_readiness() { :; }
   configure_proxy_stage() { :; }
   verify_pools() { :; }
+  verify_pool_data_integrity() { printf 'verify %s\n' "$1" >> "${api_log}"; }
   admin_api() {
     local method="$1" path="$2" query="${3:-}" body="${4:-}"
     printf '%s %s %s\n' "${method}" "${path}" "${body}" >> "${api_log}"
@@ -680,6 +683,7 @@ test_hot_reload_expand_and_decommission_preserve_pid() (
   }
 
   step5_expand_pool2 >/dev/null
+  grep -Fxq 'verify step5-expand-pool2' "${api_log}" || fail "hot-reload expansion must verify object integrity"
   assert_eq "0" "$(wc -l < "${stop_log}" | tr -d ' ')" "hot-reload expand must never stop existing nodes"
   grep -Fq 'POST /rustfs/admin/v3/pools/maintenance/enter' "${api_log}" || fail "missing maintenance/enter call"
   grep -Fq 'POST /rustfs/admin/v3/pools/config/check' "${api_log}" || fail "missing config/check call"
