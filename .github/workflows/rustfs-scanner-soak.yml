@@ -128,7 +128,9 @@ jobs:
         continue-on-error: true
         env:
           SELECTED_CASES: ${{ steps.mode.outputs.cases }}
-          RUSTFS_PERF_GATE_PROFILE: weekly
+          RUSTFS_PERF_GATE_PROFILE: ${{ steps.mode.outputs.soak_mode == 'monthly' && 'monthly' || 'weekly' }}
+          RUSTFS_PERF_MEDIA: ${{ inputs.media || 'flash' }}
+          INPUT_PACKAGE_URL: ${{ inputs.package_url }}
         run: |
           set -euo pipefail
           CANDIDATE_JSON="${FUNCTIONAL_ARTIFACTS_DIR}/candidate-manifest.json"
@@ -139,7 +141,7 @@ jobs:
               manifest = json.loads(chain_raw)["candidate"]["manifest"]
           else:
               manifest = {
-                  "package_url": os.environ.get("RUSTFS_NIGHTLY_PACKAGE_URL", ""),
+                  "package_url": os.environ.get("INPUT_PACKAGE_URL") or os.environ.get("RUSTFS_NIGHTLY_PACKAGE_URL", ""),
                   "package_sha256": os.environ.get("PACKAGE_SHA256", "0" * 64),
                   "source_sha": os.environ.get("GITHUB_SHA", "0" * 40),
                   "binary_sha256": os.environ.get("BINARY_SHA256", "0" * 64),
@@ -150,11 +152,31 @@ jobs:
           IFS=',' read -r -a CASE_LIST <<< "${SELECTED_CASES}"
           OVERALL_RC=0
           for case_id in "${CASE_LIST[@]}"; do
-            ./scripts/run_validation_case.sh \
-              "${case_id}" \
-              "${CANDIDATE_JSON}" \
-              "${TESTING_COMMIT}" \
-              "${FUNCTIONAL_ARTIFACTS_DIR}/run-${case_id}" 2>&1 | tee -a "${LOG_FILE}" || OVERALL_RC=1
+            case_id="${case_id#"${case_id%%[![:space:]]*}"}"
+            case_id="${case_id%"${case_id##*[![:space:]]}"}"
+            [ -n "${case_id}" ] || continue
+            RUN_DIR="${FUNCTIONAL_ARTIFACTS_DIR}/run-${case_id}"
+            case "${case_id}" in
+              perf.scanner-*)
+                RUNNER="./rustfs-scanner-perf-gate.sh" ;;
+              scanner.all-in-one.*)
+                RUNNER="./rustfs-scanner-all-in-one-test.sh" ;;
+              *)
+                printf 'unsupported soak case: %s\n' "${case_id}" >&2
+                OVERALL_RC=1
+                continue ;;
+            esac
+            "${RUNNER}" \
+              --validation-case "${case_id}" \
+              --candidate-manifest "${CANDIDATE_JSON}" \
+              --testing-commit "${TESTING_COMMIT}" \
+              --validation-artifacts-dir "${RUN_DIR}" \
+              -y 2>&1 | tee -a "${LOG_FILE}" || OVERALL_RC=1
+            python3 scripts/validation_report.py \
+              --catalog validation-cases.json \
+              --results-dir "${RUN_DIR}/cases" \
+              --output "${RUN_DIR}/validation-report.md" \
+              --gate-case "${case_id}" 2>&1 | tee -a "${LOG_FILE}" || OVERALL_RC=1
           done
           exit "${OVERALL_RC}"
 
@@ -163,6 +185,7 @@ jobs:
         if: ${{ always() && steps.evidence.outcome == 'success' }}
         env:
           SOAK_MODE: ${{ steps.mode.outputs.soak_mode }}
+          SELECTED_CASES: ${{ steps.mode.outputs.cases }}
         run: |
           set -euo pipefail
           {
@@ -170,9 +193,23 @@ jobs:
             echo ""
             echo "| Case | Status | Assertions | Cleanup | Reason |"
             echo "| --- | --- | --- | --- | --- |"
-            for report in "${FUNCTIONAL_ARTIFACTS_DIR}"/run-*/*/report.md; do
+            MATCHED_ROWS=""
+            for report in "${FUNCTIONAL_ARTIFACTS_DIR}"/run-*/report.md; do
               [ -f "${report}" ] || continue
-              grep -E '^\| (perf\.scanner-|scanner\.all-in-one\.)' "${report}" || true
+              rows="$(grep -E '^\| (perf\.scanner-|scanner\.all-in-one\.)' "${report}" || true)"
+              if [ -n "${rows}" ]; then
+                printf '%s\n' "${rows}"
+                MATCHED_ROWS="${MATCHED_ROWS}"$'\n'"${rows}"
+              fi
+            done
+            IFS=',' read -r -a CASE_LIST <<< "${SELECTED_CASES}"
+            for case_id in "${CASE_LIST[@]}"; do
+              case_id="${case_id#"${case_id%%[![:space:]]*}"}"
+              case_id="${case_id%"${case_id##*[![:space:]]}"}"
+              [ -n "${case_id}" ] || continue
+              if ! printf '%s\n' "${MATCHED_ROWS}" | grep -Fq "| ${case_id} |"; then
+                printf '| %s | FAIL | 0/0 | FAIL | case report missing |\n' "${case_id}"
+              fi
             done
           } > "${REPORT_FILE}"
           cat "${REPORT_FILE}" >> "${GITHUB_STEP_SUMMARY}"

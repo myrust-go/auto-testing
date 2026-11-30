@@ -43,14 +43,20 @@ from scripts.perf_gate.telemetry import (
     parse_scanner_status,
 )
 from scripts.perf_gate.warp_runner import (
+    WORKLOAD_PROFILES,
+    _extract_sample_duration_ms,
+    _extract_sample_ttfb_ms,
     build_deep_namespace_seed_plan,
     build_warp_command,
     compute_percentiles,
+    load_warp_samples_file,
     parse_duration_ms,
     parse_size_bytes,
     parse_warp_csv_samples,
     parse_warp_json_samples,
+    parse_warp_summary_json,
     parse_warp_text_report,
+    run_warp_workload,
 )
 from scripts.validation_report import validate_results
 
@@ -224,10 +230,16 @@ def _healthy_speed_runs() -> list[dict]:
     return runs
 
 
-def _healthy_soak_data(*, rss_slope_per_hour: float = 0.25, certified: bool = True, zero_source: str | None = None) -> dict:
+def _healthy_soak_data(
+    *,
+    rss_slope_per_hour: float = 0.25,
+    certified: bool = True,
+    zero_source: str | None = None,
+    duration_hours: float = 6.0,
+) -> dict:
     samples = []
     for idx in range(12):
-        hour = idx * 0.5
+        hour = idx * (duration_hours / 11.0)
         samples.append(
             {
                 "elapsed_hours": hour,
@@ -352,6 +364,115 @@ class WarpRunnerTests(unittest.TestCase):
         parsed_text = parse_warp_text_report(text_report, method="list", object_size="4KiB")
         self.assertAlmostEqual(parsed_text["ops_per_sec"], 1450.0)
         self.assertAlmostEqual(parsed_text["latency_ms"]["p99"], 9.8)
+
+    def test_unit_accurate_sample_duration_and_summary_json_and_benchdata(self) -> None:
+        self.assertIn("monthly", WORKLOAD_PROFILES)
+        self.assertGreaterEqual(WORKLOAD_PROFILES["monthly"].seed_objects, 200_000)
+
+        # Explicit unit-typed fields without broken >= 10_000 heuristic!
+        self.assertAlmostEqual(_extract_sample_duration_ms({"duration_ns": 5_000}) or 0.0, 0.005)
+        self.assertAlmostEqual(_extract_sample_duration_ms({"latency_us": 2_500}) or 0.0, 2.5)
+        self.assertAlmostEqual(_extract_sample_duration_ms({"duration_ms": 15_000}) or 0.0, 15_000.0)
+        self.assertAlmostEqual(_extract_sample_duration_ms({"latency_s": 1.25}) or 0.0, 1_250.0)
+        self.assertAlmostEqual(_extract_sample_duration_ms({"duration": "750µs"}) or 0.0, 0.75)
+        self.assertAlmostEqual(
+            _extract_sample_duration_ms({"start_ns": 1_000_000, "end_ns": 3_500_000}) or 0.0,
+            2.5,
+        )
+        self.assertIsNone(_extract_sample_duration_ms({"start_ns": None, "end_ns": ""}))
+        with self.assertRaises(ValueError):
+            _extract_sample_duration_ms({"duration": 12_345})
+        with self.assertRaises(ValueError):
+            _extract_sample_duration_ms({"start_ns": True, "end_ns": 100})
+        with self.assertRaises(ValueError):
+            _extract_sample_duration_ms({"start_ns": "bad", "end_ns": 100})
+
+        self.assertAlmostEqual(_extract_sample_ttfb_ms({"first_byte_ms": "1.5ms"}) or 0.0, 1.5)
+        self.assertAlmostEqual(_extract_sample_ttfb_ms({"first_byte_us": 400}) or 0.0, 0.4)
+
+        summary_payload = json.dumps(
+            {
+                "total": {
+                    "throughput": {
+                        "bytes_per_sec": 104_857_600.0,
+                        "obj_per_sec": 400.0,
+                        "measure_duration_millis": 60_000,
+                    },
+                    "latencies": {
+                        "avg_ms": 3.2,
+                        "median_ms": 2.8,
+                        "p90_ms": 5.1,
+                        "p95_ms": 6.4,
+                        "99th_ms": 8.9,
+                        "p99.9": "12.4ms",
+                    },
+                    "requests_by_client": {"client-0": 24_000},
+                    "errors": 0,
+                }
+            }
+        )
+        parsed_sum = parse_warp_summary_json(
+            summary_payload, method="mixed", object_size="256KiB", concurrency=64
+        )
+        self.assertAlmostEqual(parsed_sum["throughput_mib_s"], 100.0)
+        self.assertAlmostEqual(parsed_sum["ops_per_sec"], 400.0)
+        self.assertAlmostEqual(parsed_sum["latency_ms"]["p50"], 2.8)
+        self.assertAlmostEqual(parsed_sum["latency_ms"]["p99"], 8.9)
+        self.assertAlmostEqual(parsed_sum["latency_ms"]["p999"], 12.4)
+        self.assertEqual(parsed_sum["sample_count"], 24_000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            csv_file = tdir / "samples.csv"
+            csv_file.write_text("duration_ms,first_byte_ms,bytes,http_status\n2.0,0.5,4096,200\n4.0,1.0,4096,200\n")
+            loaded_csv = load_warp_samples_file(csv_file, method="put", object_size="4KiB")
+            self.assertEqual(loaded_csv["sample_count"], 2)
+            self.assertEqual(loaded_csv["latency_ms"]["p99"], 4.0)
+
+            json_file = tdir / "samples.json"
+            json_file.write_text(json.dumps([{"latency_us": 1500, "bytes": 4096, "http_status": 200}]))
+            loaded_json = load_warp_samples_file(json_file, method="put", object_size="4KiB", duration_seconds=1.0)
+            self.assertAlmostEqual(loaded_json["latency_ms"]["p50"], 1.5)
+
+            zst_file = tdir / "samples.csv.zst"
+            zst_file.write_bytes(b"fake-zst")
+            from unittest import mock
+
+            with mock.patch("scripts.perf_gate.warp_runner.subprocess.run") as m_run:
+                m_run.return_value = subprocess.CompletedProcess(
+                    ["zstd", "-dc", str(zst_file)],
+                    0,
+                    stdout="duration_ns,bytes,http_status\n3000000,4096,200\n5000000,4096,200\n",
+                    stderr="",
+                )
+                loaded_zst = load_warp_samples_file(zst_file, method="get", object_size="4KiB", duration_seconds=1.0)
+                self.assertAlmostEqual(loaded_zst["latency_ms"]["p99"], 5.0)
+
+            # Verify run_warp_workload combines benchdata .csv + stdout --json summary!
+            fake_warp_script = tdir / "fake-warp.sh"
+            fake_warp_script.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "BENCH=\"\"\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = \"--benchdata\" ]; then BENCH=\"$2\"; shift 2; else shift; fi\n"
+                "done\n"
+                "printf 'duration_ms,bytes,http_status\\n1.5,4096,200\\n3.5,4096,200\\n' > \"${BENCH}.csv\"\n"
+                f"cat <<'JSON'\n{summary_payload}\nJSON\n",
+                encoding="utf-8",
+            )
+            fake_warp_script.chmod(0o755)
+            wl_out = run_warp_workload(
+                "mixed",
+                hosts=["127.0.0.1:9000"],
+                bucket="bkt",
+                output_dir=tdir / "wl-out",
+                object_size="4KiB",
+                warp_bin=str(fake_warp_script),
+            )
+            self.assertEqual(wl_out["source_format"], "benchdata+summary-json")
+            self.assertAlmostEqual(wl_out["latency_ms"]["p99"], 3.5)
+            self.assertAlmostEqual(wl_out["ops_per_sec"], 400.0)
 
 
 class TelemetryParsingTests(unittest.TestCase):
@@ -527,13 +648,79 @@ class PerformanceGateEvaluatorTests(unittest.TestCase):
         self.assertFalse(leaking["passed"])
         self.assertTrue(any("RSS leak slope" in f for f in leaking["failures"]))
 
-        uncert = evaluate_soak_stability(_healthy_soak_data(certified=False), duration_hours_target=24.0)
+        uncert = evaluate_soak_stability(
+            _healthy_soak_data(certified=False, duration_hours=24.0), duration_hours_target=24.0
+        )
         self.assertFalse(uncert["passed"])
         self.assertTrue(any("without certified usage" in f for f in uncert["failures"]))
 
         vacuous = evaluate_soak_stability(_healthy_soak_data(zero_source="heal"), duration_hours_target=6.0)
         self.assertFalse(vacuous["passed"])
         self.assertTrue(any("vacuous-soak" in f for f in vacuous["failures"]))
+
+        # Short observed soak duration (< 95% of target) fails closed.
+        short_soak = _healthy_soak_data(duration_hours=2.0)
+        res_short = evaluate_soak_stability(short_soak, duration_hours_target=6.0)
+        self.assertFalse(res_short["passed"])
+        self.assertTrue(any("observed duration" in f for f in res_short["failures"]))
+
+        # Node scrape errors or < 4 valid samples fail closed without 0.0 RSS skew.
+        err_soak = _healthy_soak_data(duration_hours=6.0)
+        err_soak["samples"][2]["node_errors"] = {"vm001": "SSH timeout"}
+        del err_soak["samples"][2]["nodes"]["vm001"]
+        res_err = evaluate_soak_stability(err_soak, duration_hours_target=6.0)
+        self.assertFalse(res_err["passed"])
+        self.assertTrue(any("node scrape error" in f for f in res_err["failures"]))
+
+    def test_nan_inf_and_empty_telemetry_fail_closed_across_gates(self) -> None:
+        import math
+        from scripts.perf_gate.telemetry import _as_float
+
+        # Prometheus parser still accepts +Inf/NaN buckets, while telemetry/gates reject non-finite values.
+        prom = parse_prometheus_text('http_bucket{le="+Inf"} 42\ngauge_nan NaN\n')
+        self.assertEqual(prom[0]["value"], 42.0)
+        self.assertTrue(math.isnan(prom[1]["value"]))
+        with self.assertRaises(ValueError):
+            _as_float(float("nan"))
+        with self.assertRaises(ValueError):
+            _as_float("Inf")
+
+        # NaN in ABBA workload latency fails closed.
+        nan_phases = _healthy_abba_phases()
+        nan_phases[2]["workloads"][0]["latency_ms"]["p99"] = float("nan")
+        res_nan = evaluate_abba_matrix(nan_phases)
+        self.assertFalse(res_nan["passed"])
+        self.assertTrue(any("non-finite" in f for f in res_nan["failures"]))
+
+        # Missing host CPU/RSS telemetry or empty disk_io_budget or non-zero failed/missed fails closed.
+        no_host = _healthy_abba_phases()
+        for p in no_host:
+            if p["mode"] == "B":
+                p["host_telemetry"] = {}
+        self.assertFalse(evaluate_abba_matrix(no_host)["passed"])
+
+        empty_budget = _healthy_abba_phases()
+        empty_budget[2]["scanner_status_after"]["disk_io_budget"] = []
+        self.assertFalse(evaluate_abba_matrix(empty_budget)["passed"])
+
+        failed_src = _healthy_abba_phases()
+        failed_src[2]["scanner_status_after"]["work_sources"]["heal"]["failed"] = 1
+        self.assertFalse(evaluate_abba_matrix(failed_src)["passed"])
+
+        # Speed budget rejects invalid media, empty disk_io_budget, and Inf rates.
+        with self.assertRaises(ValueError):
+            evaluate_speed_budget_compliance(_healthy_speed_runs(), media="tape")
+        inf_speed = _healthy_speed_runs()
+        inf_speed[0]["scan_objects_per_sec"] = float("inf")
+        self.assertFalse(evaluate_speed_budget_compliance(inf_speed)["passed"])
+
+        # Historical baseline fails closed when zero workload keys match or baseline is NaN.
+        empty_hist = compare_historical_baseline(
+            {"put:4KiB": {"throughput": 100.0, "p99_ms": 5.0}},
+            {"release": "v1.0.0", "mode_c_workloads": {"other:1MiB": {"throughput": 100.0, "p99_ms": 5.0}}},
+        )
+        self.assertFalse(empty_hist["passed"])
+        self.assertTrue(any("zero workload keys" in f for f in empty_hist["failures"]))
 
 
 class PerfGateReceiptAndCliTests(unittest.TestCase):
@@ -564,8 +751,8 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
         obs_map = {
             "perf.scanner-impact-abba": {"phases": _healthy_abba_phases(), "cleanup": {"status": "PASS"}},
             "perf.scanner-speed-budget-compliance": {"speed_runs": _healthy_speed_runs(), "cleanup": {"status": "PASS"}},
-            "perf.scanner-soak-6h": _healthy_soak_data(),
-            "perf.scanner-soak-24h": _healthy_soak_data(),
+            "perf.scanner-soak-6h": _healthy_soak_data(duration_hours=6.0),
+            "perf.scanner-soak-24h": _healthy_soak_data(duration_hours=24.0),
         }
         obs_file = self.root / "perf-obs.json"
         obs_file.write_text(json.dumps(obs_map), encoding="utf-8")
@@ -590,6 +777,10 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertTrue((artifacts / "dashboard-report.json").is_file())
+        agg_dash = json.loads((artifacts / "dashboard-report.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(agg_dash["cases"].keys()), set(PERF_CASES))
+        for cid in PERF_CASES:
+            self.assertTrue((artifacts / f"dashboard-report-{cid}.json").is_file())
         self.assertTrue((artifacts / "summary.md").is_file())
 
         for case_id in PERF_CASES:
@@ -689,13 +880,19 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
         self.assertEqual(len(parsed["abba_schedule"]), 12)
 
     def test_live_perf_driver_supports_abba_speed_and_soak(self) -> None:
-        from scripts.validation_scanner_usage.client import Evidence
+        from scripts.validation_scanner_usage.client import Evidence, ProbeError
+
+        clock = {"now": 1000.0}
+
+        def fake_clock() -> float:
+            return clock["now"]
 
         class FakeAdmin:
             def __init__(self) -> None:
                 self.step = 0
+                self.deleted_buckets: list[str] = []
 
-            def admin(self, path: str) -> dict:
+            def admin(self, path: str, **_kwargs: object) -> dict:
                 self.step += 1
                 if path.endswith("/scanner/status"):
                     st = _scanner_status_fixture(
@@ -703,7 +900,8 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
                         sleep_events=15 * self.step,
                         wait_events=12 * self.step,
                     )
-                    st["objects_scanned"] = self.step * (self.step + 1) * 100
+                    # Cubic growth ensures scan_objects_per_sec increases strictly across speed profiles.
+                    st["objects_scanned"] = (self.step ** 3) * 100
                     return st
                 return {
                     "scanner_cycle": 10,
@@ -721,25 +919,47 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
                     },
                 }
 
+            def s3(self, op: str, *args: object, **_kwargs: object) -> dict:
+                tokens = [str(a) for a in args]
+                if op == "list-object-versions":
+                    return {"Versions": [], "DeleteMarkers": []}
+                if op == "delete-bucket" and "--bucket" in tokens:
+                    self.deleted_buckets.append(tokens[tokens.index("--bucket") + 1])
+                return {}
+
         tick = {"n": 0}
 
         def fake_node_fetch(_node: str) -> dict:
             tick["n"] += 1
             return {
-                "proc_stat": {"total_ticks": tick["n"] * 5, "clk_tck": 100},
+                "pid": 4242,
+                "nproc": 16,
+                "proc_stat": {"total_ticks": tick["n"] * 20, "clk_tck": 100},
                 "proc_status": {"vm_rss_bytes": 120 * 1024 * 1024},
                 "proc_io": {},
                 "fd_count": 64,
-                "diskstats": {},
+                "diskstats": {
+                    "nvme0n1": {
+                        "reads_completed": tick["n"] * 600,
+                        "writes_completed": tick["n"] * 400,
+                        "sectors_read": tick["n"] * 8000,
+                        "sectors_written": tick["n"] * 4000,
+                        "io_ticks_ms": tick["n"] * 100,
+                        "sector_bytes": 512,
+                    }
+                },
                 "net_dev": {},
             }
 
         def fake_collector(path: Path) -> TelemetryCollector:
             return TelemetryCollector(
-                ["vm000"], path, interval_seconds=60.0, node_fetcher=fake_node_fetch
+                ["vm000"], path, interval_seconds=60.0, node_fetcher=fake_node_fetch, clock_fn=fake_clock
             )
 
+        warp_step = {"step_s": 15.0}
+
         def fake_warp(method: str, **_kwargs: object) -> dict:
+            clock["now"] += warp_step["step_s"]
             return {
                 "method": method,
                 "object_size": "4KiB",
@@ -752,6 +972,8 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
             }
 
         modes_seen: list[dict[str, str]] = []
+        readiness_checks = {"count": 0}
+        fake_admin = FakeAdmin()
         ev = Evidence(self.root / "live-perf-ev")
         driver = LivePerfGateDriver(
             hosts=["127.0.0.1:9000"],
@@ -759,17 +981,85 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
             workload_profile="smoke",
             ssh_user="azureuser",
             evidence=ev,
-            admin_client=FakeAdmin(),
+            admin_client=fake_admin,
             mode_switcher=lambda env: modes_seen.append(dict(env)),
             warp_executor=fake_warp,
             collector_factory=fake_collector,
+            clock_fn=fake_clock,
+            sleep_fn=lambda s: None,
+            readiness_waiter=lambda: readiness_checks.__setitem__("count", readiness_checks["count"] + 1),
         )
         abba_obs = driver.run_case("perf.scanner-impact-abba")
         self.assertTrue(modes_seen)
-        self.assertTrue(evaluate_abba_matrix(abba_obs["phases"])["passed"])
+        self.assertGreater(readiness_checks["count"], 0)
+        self.assertEqual(abba_obs["cleanup"]["status"], "PASS")
+        self.assertTrue(fake_admin.deleted_buckets)
+        abba_eval = evaluate_abba_matrix(abba_obs["phases"])
+        self.assertTrue(abba_eval["passed"], abba_eval["failures"])
 
+        # Speed-budget compliance live driver path (verifying diskstats_delta & cleanup).
+        speed_obs = driver.run_case("perf.scanner-speed-budget-compliance")
+        self.assertEqual(speed_obs["cleanup"]["status"], "PASS")
+        self.assertTrue(all("nvme0n1" in r["diskstats_delta"] for r in speed_obs["speed_runs"]))
+        speed_eval = evaluate_speed_budget_compliance(speed_obs["speed_runs"])
+        self.assertTrue(speed_eval["passed"], speed_eval["failures"])
+
+        # 6h soak live driver path with advancing monotonic clock (3600s per window).
+        warp_step["step_s"] = 3600.0
         soak_obs = driver.run_case("perf.scanner-soak-6h")
-        self.assertTrue(evaluate_soak_stability(soak_obs, duration_hours_target=6.0)["passed"])
+        self.assertEqual(soak_obs["cleanup"]["status"], "PASS")
+        soak_eval = evaluate_soak_stability(soak_obs, duration_hours_target=6.0)
+        self.assertTrue(soak_eval["passed"], soak_eval["failures"])
+
+        # Node scrape error during soak is recorded in node_errors (never masked as 0.0) and fails closed.
+        def broken_node_fetch(_node: str) -> dict:
+            raise RuntimeError("SSH connection reset")
+
+        broken_driver = LivePerfGateDriver(
+            hosts=["127.0.0.1:9000"],
+            nodes=["vm000"],
+            workload_profile="smoke",
+            ssh_user="azureuser",
+            evidence=Evidence(self.root / "live-perf-broken"),
+            admin_client=FakeAdmin(),
+            mode_switcher=lambda _env: None,
+            warp_executor=fake_warp,
+            collector_factory=lambda p: TelemetryCollector(
+                ["vm000"], p, interval_seconds=60.0, node_fetcher=broken_node_fetch, clock_fn=fake_clock
+            ),
+            clock_fn=fake_clock,
+            sleep_fn=lambda s: None,
+            readiness_waiter=lambda: None,
+        )
+        broken_soak = broken_driver.run_case("perf.scanner-soak-6h")
+        self.assertTrue(all("vm000" in s["node_errors"] for s in broken_soak["samples"]))
+        self.assertTrue(all("vm000" not in s["nodes"] for s in broken_soak["samples"]))
+        self.assertFalse(evaluate_soak_stability(broken_soak, duration_hours_target=6.0)["passed"])
+
+        # Missing cleanup status in observations defaults to FAIL in execute_perf_case.
+        missing_cleanup_file = self.root / "no-cleanup.json"
+        missing_cleanup_file.write_text(json.dumps({"phases": _healthy_abba_phases()}), encoding="utf-8")
+        no_cleanup_art = self.root / "no-cleanup-artifacts"
+        rc_nc = perf_runner_main(
+            [
+                "--validation-case",
+                "perf.scanner-impact-abba",
+                "--candidate-manifest",
+                str(self.manifest),
+                "--testing-commit",
+                self.head,
+                "--validation-artifacts-dir",
+                str(no_cleanup_art),
+                "--rc-bin",
+                str(self.rc_bin),
+                "--observations-file",
+                str(missing_cleanup_file),
+                "-y",
+            ]
+        )
+        self.assertEqual(rc_nc, 1)
+        nc_receipt = json.loads((no_cleanup_art / "cases/perf.scanner-impact-abba.json").read_text(encoding="utf-8"))
+        self.assertEqual(nc_receipt["cleanup_status"], "FAIL")
 
 
 if __name__ == "__main__":

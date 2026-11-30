@@ -14,11 +14,12 @@ on:
         required: false
         type: string
       profile:
-        description: Workload scale profile (nightly=50k objects, weekly=200k objects, smoke=2k)
+        description: Workload scale profile (nightly=50k objects, weekly=200k objects, monthly=250k, smoke=2k)
         type: choice
         options:
           - nightly
           - weekly
+          - monthly
           - smoke
         default: nightly
       media:
@@ -100,6 +101,7 @@ jobs:
           RUSTFS_PERF_GATE_PROFILE: ${{ inputs.profile || 'nightly' }}
           RUSTFS_PERF_MEDIA: ${{ inputs.media || 'flash' }}
           RUSTFS_PERF_BASELINE: ${{ inputs.baseline_json || '' }}
+          INPUT_PACKAGE_URL: ${{ inputs.package_url }}
         run: |
           set -euo pipefail
           CANDIDATE_JSON="${FUNCTIONAL_ARTIFACTS_DIR}/candidate-manifest.json"
@@ -110,7 +112,7 @@ jobs:
               manifest = json.loads(chain_raw)["candidate"]["manifest"]
           else:
               manifest = {
-                  "package_url": os.environ.get("RUSTFS_NIGHTLY_PACKAGE_URL", ""),
+                  "package_url": os.environ.get("INPUT_PACKAGE_URL") or os.environ.get("RUSTFS_NIGHTLY_PACKAGE_URL", ""),
                   "package_sha256": os.environ.get("PACKAGE_SHA256", "0" * 64),
                   "source_sha": os.environ.get("GITHUB_SHA", "0" * 40),
                   "binary_sha256": os.environ.get("BINARY_SHA256", "0" * 64),
@@ -118,18 +120,27 @@ jobs:
           print(json.dumps(manifest, indent=2))
           PY
           TESTING_COMMIT="$(git rev-parse HEAD)"
-          ./scripts/run_validation_case.sh \
-            perf.scanner-impact-abba \
-            "${CANDIDATE_JSON}" \
-            "${TESTING_COMMIT}" \
-            "${FUNCTIONAL_ARTIFACTS_DIR}/run-abba" 2>&1 | tee -a "${LOG_FILE}"
+          RUN_DIR="${FUNCTIONAL_ARTIFACTS_DIR}/run-abba"
+          OVERALL_RC=0
+          ./rustfs-scanner-perf-gate.sh \
+            --validation-case perf.scanner-impact-abba \
+            --candidate-manifest "${CANDIDATE_JSON}" \
+            --testing-commit "${TESTING_COMMIT}" \
+            --validation-artifacts-dir "${RUN_DIR}" \
+            -y 2>&1 | tee -a "${LOG_FILE}" || OVERALL_RC=1
+          python3 scripts/validation_report.py \
+            --catalog validation-cases.json \
+            --results-dir "${RUN_DIR}/cases" \
+            --output "${RUN_DIR}/validation-report.md" \
+            --gate-case perf.scanner-impact-abba 2>&1 | tee -a "${LOG_FILE}" || OVERALL_RC=1
+          exit "${OVERALL_RC}"
 
       - name: Generate performance gate report
         id: chain_report
         if: ${{ always() && steps.evidence.outcome == 'success' }}
         run: |
           set -euo pipefail
-          SRC_REPORT="${FUNCTIONAL_ARTIFACTS_DIR}/run-abba/perf.scanner-impact-abba/report.md"
+          SRC_REPORT="${FUNCTIONAL_ARTIFACTS_DIR}/run-abba/report.md"
           if [ -s "${SRC_REPORT}" ]; then
             cp "${SRC_REPORT}" "${REPORT_FILE}"
           else

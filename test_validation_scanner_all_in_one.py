@@ -321,6 +321,14 @@ class TopologyAndLeaseTests(unittest.TestCase):
         self.assertIn('Environment="RUSTFS_SCANNER_ENABLED=true"', systemd)
         self.assertIn('Environment="RUSTFS_ILM_DEBUG_DAY_SECS=10"', systemd)
 
+    def test_render_systemd_env_escapes_backslash_and_rejects_newlines(self) -> None:
+        rendered = render_systemd_env({"RUSTFS_CUSTOM": r'a\"b\c'})
+        self.assertIn('Environment="RUSTFS_CUSTOM=a\\\\\\"b\\\\c"', rendered)
+        with self.assertRaisesRegex(ValueError, "CR or LF"):
+            render_systemd_env({"RUSTFS_BAD": "line1\nEnvironment=INJECTED=1"})
+        with self.assertRaisesRegex(ValueError, "CR or LF"):
+            render_systemd_env({"BAD\rKEY": "val"})
+
     def test_smoke_profile_topology(self) -> None:
         spec = build_topology("smoke", run_prefix="aio-smoke")
         self.assertEqual(spec.profile, "smoke-single-4disk")
@@ -404,14 +412,27 @@ class InvariantOracleTests(unittest.TestCase):
         self.assertFalse(res.passed)
         self.assertTrue(any("resurrected" in v for v in res.violations))
 
-    def test_inv3_detects_worm_deletion_violation(self) -> None:
+    def test_inv3_detects_worm_deletion_violation_and_missing_modes(self) -> None:
         obs = _healthy_observations()
         obs["worm_objects"][0]["present_after_test"] = False
         res = verify_inv3_worm_supremacy(obs)
         self.assertFalse(res.passed)
         self.assertTrue(any("disappeared" in v for v in res.violations))
 
-    def test_inv4_detects_bidirectional_replication_loop_and_stuck_queue(self) -> None:
+        # Omitting COMPLIANCE mode or omitting delete_attempt_rejected must fail closed.
+        obs_missing_mode = _healthy_observations()
+        obs_missing_mode["worm_objects"] = obs_missing_mode["worm_objects"][1:]
+        res_mode = verify_inv3_worm_supremacy(obs_missing_mode)
+        self.assertFalse(res_mode.passed)
+        self.assertTrue(any("COMPLIANCE" in v for v in res_mode.violations))
+
+        obs_none_del = _healthy_observations()
+        obs_none_del["worm_objects"][0]["delete_attempt_rejected"] = None
+        res_del = verify_inv3_worm_supremacy(obs_none_del)
+        self.assertFalse(res_del.passed)
+        self.assertTrue(any("delete attempt was not rejected" in v for v in res_del.violations))
+
+    def test_inv4_detects_bidirectional_replication_loop_stuck_queue_and_vacuity(self) -> None:
         obs = _healthy_observations()
         obs["ilm_replication"]["bidirectional_loop_events"] = 3
         obs["ilm_replication"]["pending_queue_count_after"] = 4
@@ -420,7 +441,15 @@ class InvariantOracleTests(unittest.TestCase):
         self.assertTrue(any("loop detected" in v for v in res.violations))
         self.assertTrue(any("did not drain to 0 pending" in v for v in res.violations))
 
-    def test_inv5_detects_uncertified_usage_and_inflation(self) -> None:
+        vacuous = _healthy_observations()
+        vacuous["ilm_replication"]["site_a_final_versions"] = []
+        vacuous["ilm_replication"]["site_b_final_versions"] = []
+        vacuous["ilm_replication"]["expected_replicated_delete_markers"] = []
+        res_vac = verify_inv4_ilm_replication_convergence(vacuous)
+        self.assertFalse(res_vac.passed)
+        self.assertTrue(any("INV-4 vacuous" in v for v in res_vac.violations))
+
+    def test_inv5_detects_uncertified_usage_inflation_and_incomplete_truth(self) -> None:
         obs = _healthy_observations()
         obs["usage_convergence"]["snapshots"][-1]["snapshot"]["buckets_usage"]["aio-test-site-repl"]["usage_value_state"] = "carried"
         res = verify_inv5_certified_usage_ground_truth(obs)
@@ -433,6 +462,12 @@ class InvariantOracleTests(unittest.TestCase):
         self.assertFalse(res2.passed)
         self.assertTrue(any("count mismatch" in v for v in res2.violations))
 
+        obs3 = _healthy_observations()
+        del obs3["usage_convergence"]["ground_truth_buckets"]["aio-test-site-repl"]["markers"]
+        res3 = verify_inv5_certified_usage_ground_truth(obs3)
+        self.assertFalse(res3.passed)
+        self.assertTrue(any("markers" in v for v in res3.violations))
+
     def test_inv6_rejects_any_vacuous_scanner_work_source(self) -> None:
         for src in SCANNER_WORK_SOURCES:
             with self.subTest(vacuous_source=src):
@@ -444,13 +479,14 @@ class InvariantOracleTests(unittest.TestCase):
                 self.assertFalse(res.passed)
                 self.assertTrue(any(f"'{src}'" in v and "anti-vacuity" in v for v in res.violations))
 
-    def test_inv6_detects_leader_epoch_regression_and_lock_timeout(self) -> None:
+    def test_inv6_detects_leader_epoch_and_independent_cycle_regression_and_lock_timeout(self) -> None:
         obs = _healthy_observations()
-        obs["leader_epoch_trace"].append({"leader_epoch": 1, "scanner_cycle": 5})
+        # Even when leader_epoch bumps (2 -> 3), scanner_cycle regressing (12 -> 5) MUST fail!
+        obs["leader_epoch_trace"].append({"leader_epoch": 3, "scanner_cycle": 5})
         obs["lock_timeout_503_count"] = 2
         res = verify_inv6_all_sources_anti_starvation(obs)
         self.assertFalse(res.passed)
-        self.assertTrue(any("regressed" in v for v in res.violations))
+        self.assertTrue(any("scanner_cycle regressed" in v for v in res.violations))
         self.assertTrue(any("503" in v for v in res.violations))
 
     def test_inv7_detects_scanner_stall_and_mrf_retry_storm(self) -> None:
@@ -638,13 +674,69 @@ class EndToEndReceiptGateTests(unittest.TestCase):
 
         topo = build_topology("smoke", seed_objects=4, run_prefix="aio-live")
 
-        class FakeS3AdminClient:
+        class FakeClusterState:
             def __init__(self) -> None:
+                self.sites: dict[str, FakeS3AdminClient] = {}
+                self.tier_name: str | None = None
+                self.tier_bucket: str | None = None
+                self.bucket_repl_map: dict[str, str] = {}
+                self.site_repl_enabled = False
+                self.lifecycle_rules: dict[str, list[dict]] = {}
+                self.admin_ops: list[tuple[str, str]] = []
+                self.wide_max_keys_seen = 0
+                self.clock = 100.0
+
+            def propagate_background_duties(self) -> None:
+                site_a = self.sites[topo.site_a.endpoints[0]]
+                site_b = self.sites[topo.site_b.endpoints[0]]
+                tier = self.sites[topo.warm_tier.endpoints[0]]
+                # 1. Bucket replication (including delete markers)
+                for src_bkt, dst_bkt in self.bucket_repl_map.items():
+                    site_b.buckets.setdefault(dst_bkt, {})
+                    site_b.markers.setdefault(dst_bkt, [])
+                    for vid, obj in site_a.buckets.get(src_bkt, {}).items():
+                        site_b.buckets[dst_bkt][vid] = copy.deepcopy(obj)
+                    existing_dm = {(m["Key"], m["VersionId"]) for m in site_b.markers[dst_bkt]}
+                    for dm in site_a.markers.get(src_bkt, []):
+                        if (dm["Key"], dm["VersionId"]) not in existing_dm:
+                            site_b.markers[dst_bkt].append(copy.deepcopy(dm))
+                # 2. Site replication across versioned buckets
+                if self.site_repl_enabled:
+                    for bkt in (topo.buckets.site_repl_bucket, topo.buckets.bitrot_heal_bucket):
+                        if bkt in site_a.buckets:
+                            site_b.buckets.setdefault(bkt, {})
+                            site_b.markers.setdefault(bkt, [])
+                            for vid, obj in site_a.buckets[bkt].items():
+                                site_b.buckets[bkt][vid] = copy.deepcopy(obj)
+                # 3. Lifecycle Warm Tier transition
+                if self.tier_name and self.tier_bucket:
+                    for bkt, rules in self.lifecycle_rules.items():
+                        for rule in rules:
+                            prefix = (rule.get("Filter") or {}).get("Prefix", "")
+                            transitions = rule.get("Transitions") or []
+                            if transitions:
+                                sc = transitions[0]["StorageClass"]
+                                for vid, obj in site_a.buckets.get(bkt, {}).items():
+                                    if obj["Key"].startswith(prefix):
+                                        obj["storage_class"] = sc
+                                        t_vid = f"{bkt}-{vid}"
+                                        t_copy = copy.deepcopy(obj)
+                                        t_copy["VersionId"] = t_vid
+                                        tier.buckets.setdefault(self.tier_bucket, {})[t_vid] = t_copy
+
+        class FakeS3AdminClient:
+            def __init__(self, endpoint: str, cluster: FakeClusterState) -> None:
+                self.endpoint = endpoint
+                self.cluster = cluster
                 self.buckets: dict[str, dict[str, dict]] = {}
                 self.markers: dict[str, list[dict]] = {}
+                self.versioned: dict[str, bool] = {}
                 self.admin_calls = 0
+                self.usage_polls = 0
+                self.epoch = 1
+                self.cycle = 2
 
-            def s3(self, op: str, *args: object) -> dict:
+            def s3(self, op: str, *args: object, **_kwargs: object) -> dict:
                 tokens = [str(a) for a in args]
 
                 def _arg(flag: str) -> str | None:
@@ -657,18 +749,43 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                     self.buckets.setdefault(bkt, {})
                     self.markers.setdefault(bkt, [])
                     return {}
-                if op in {
-                    "put-bucket-versioning",
-                    "put-bucket-lifecycle-configuration",
-                    "put-object-retention",
-                    "put-object-legal-hold",
-                }:
-                    if op == "put-object-retention" and vid and vid in self.buckets.get(bkt, {}):
-                        self.buckets[bkt][vid]["locked"] = "GOVERNANCE"
-                    if op == "put-object-legal-hold" and vid and vid in self.buckets.get(bkt, {}):
-                        raw = _arg("--legal-hold") or ""
-                        self.buckets[bkt][vid]["legal_hold"] = "ON" in raw
+                if op == "list-buckets":
+                    return {"Buckets": [{"Name": name} for name in sorted(self.buckets)]}
+                if op == "put-bucket-versioning":
+                    self.versioned[bkt] = True
                     return {}
+                if op == "put-bucket-lifecycle-configuration":
+                    cfg = json.loads(_arg("--lifecycle-configuration") or "{}")
+                    self.cluster.lifecycle_rules[bkt] = cfg.get("Rules", [])
+                    return {}
+                if op == "delete-bucket-lifecycle":
+                    self.cluster.lifecycle_rules.pop(bkt, None)
+                    return {}
+                if op == "put-bucket-replication":
+                    return {}
+                if op == "delete-bucket-replication":
+                    return {}
+                if op == "put-object-retention":
+                    ret = json.loads(_arg("--retention") or "{}")
+                    if vid and vid in self.buckets.get(bkt, {}):
+                        self.buckets[bkt][vid]["locked"] = ret.get("Mode")
+                        self.buckets[bkt][vid]["retain_until_mono"] = self.cluster.clock + 5.0
+                    return {}
+                if op == "get-object-retention":
+                    item = self.buckets.get(bkt, {}).get(vid or "")
+                    if not item or not item.get("locked"):
+                        raise ProbeError("NoSuchObjectLockConfiguration", "FAIL")
+                    return {"Retention": {"Mode": item["locked"], "RetainUntilDate": "2099-01-01T00:00:00Z"}}
+                if op == "put-object-legal-hold":
+                    if vid and vid in self.buckets.get(bkt, {}):
+                        raw = json.loads(_arg("--legal-hold") or "{}")
+                        self.buckets[bkt][vid]["legal_hold"] = raw.get("Status") == "ON"
+                    return {}
+                if op == "get-object-legal-hold":
+                    item = self.buckets.get(bkt, {}).get(vid or "")
+                    if not item:
+                        raise ProbeError("NoSuchKey", "FAIL")
+                    return {"LegalHold": {"Status": "ON" if item.get("legal_hold") else "OFF"}}
                 if op == "put-object":
                     body_path = Path(_arg("--body") or "")
                     payload = body_path.read_bytes()
@@ -679,9 +796,28 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         "Size": len(payload),
                         "bytes": payload,
                         "locked": None,
+                        "retain_until_mono": 0.0,
                         "legal_hold": False,
+                        "storage_class": "STANDARD",
                     }
+                    if bkt == topo.buckets.wide_bucket:
+                        self.cluster.wide_max_keys_seen = max(
+                            self.cluster.wide_max_keys_seen, len(self.buckets[bkt])
+                        )
                     return {"VersionId": new_vid}
+                if op == "head-object":
+                    entries = [
+                        v
+                        for v in self.buckets.get(bkt, {}).values()
+                        if v["Key"] == key and (vid is None or v["VersionId"] == vid)
+                    ]
+                    if not entries:
+                        raise ProbeError("NoSuchKey", "FAIL")
+                    return {
+                        "VersionId": entries[-1]["VersionId"],
+                        "ContentLength": entries[-1]["Size"],
+                        "StorageClass": entries[-1]["storage_class"],
+                    }
                 if op == "get-object":
                     out_file = Path(tokens[-1])
                     entries = [
@@ -697,54 +833,135 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                     bypass = "--bypass-governance-retention" in tokens
                     if vid:
                         item = self.buckets.get(bkt, {}).get(vid)
-                        if item and (item["legal_hold"] or (item["locked"] and not bypass)):
-                            raise ProbeError("AccessDenied", "FAIL")
+                        if item:
+                            if item["legal_hold"]:
+                                raise ProbeError("AccessDenied", "FAIL")
+                            if item["locked"] == "GOVERNANCE" and not bypass:
+                                raise ProbeError("AccessDenied", "FAIL")
+                            if item["locked"] == "COMPLIANCE" and self.cluster.clock < item["retain_until_mono"]:
+                                raise ProbeError("AccessDenied", "FAIL")
                         self.buckets.get(bkt, {}).pop(vid, None)
+                        if bkt in self.markers:
+                            self.markers[bkt] = [m for m in self.markers[bkt] if m["VersionId"] != vid]
                     else:
-                        self.markers.setdefault(bkt, []).append(
-                            {"Key": key, "VersionId": f"dm-{len(self.markers.get(bkt, [])) + 1}"}
-                        )
+                        if self.versioned.get(bkt, False):
+                            if key:
+                                self.markers.setdefault(bkt, []).append(
+                                    {
+                                        "Key": key,
+                                        "VersionId": f"dm-{len(self.markers.get(bkt, [])) + 1}",
+                                        "IsLatest": True,
+                                    }
+                                )
+                        else:
+                            for k_vid in [kv for kv, item in self.buckets.get(bkt, {}).items() if item["Key"] == key]:
+                                self.buckets[bkt].pop(k_vid, None)
                     return {}
+                if op == "list-objects-v2":
+                    return {
+                        "Contents": [
+                            {"Key": v["Key"], "Size": v["Size"]}
+                            for v in self.buckets.get(bkt, {}).values()
+                        ]
+                    }
                 if op == "list-object-versions":
+                    dm_latest = {m["Key"] for m in self.markers.get(bkt, []) if m.get("IsLatest")}
                     return {
                         "Versions": [
-                            {"Key": v["Key"], "VersionId": v["VersionId"], "Size": v["Size"], "IsLatest": True}
+                            {
+                                "Key": v["Key"],
+                                "VersionId": v["VersionId"],
+                                "Size": v["Size"],
+                                "IsLatest": v["Key"] not in dm_latest,
+                            }
                             for v in self.buckets.get(bkt, {}).values()
                         ],
                         "DeleteMarkers": list(self.markers.get(bkt, [])),
                     }
                 if op == "delete-bucket":
+                    if self.buckets.get(bkt) or self.markers.get(bkt):
+                        raise ProbeError("BucketNotEmpty", "FAIL")
                     self.buckets.pop(bkt, None)
                     self.markers.pop(bkt, None)
                     return {}
                 return {}
 
-            def admin(self, path: str) -> dict:
+            def admin_request(
+                self, method: str, path: str, *, query: str = "", payload: object = None, **_kw: object
+            ) -> object:
+                self.cluster.admin_ops.append((method, path))
+                if method == "PUT" and path == "/rustfs/admin/v3/tier" and isinstance(payload, dict):
+                    r_cfg = payload["rustfs"]
+                    self.cluster.tier_name = r_cfg["name"]
+                    self.cluster.tier_bucket = r_cfg["bucket"]
+                    return {"status": "ok"}
+                if method == "DELETE" and path.startswith("/rustfs/admin/v3/tier/"):
+                    self.cluster.tier_name = None
+                    return {"status": "ok"}
+                if method == "PUT" and path == "/rustfs/admin/v3/set-remote-target" and isinstance(payload, dict):
+                    src_bkt = query.split("bucket=")[-1]
+                    dst_bkt = payload["targetbucket"]
+                    self.cluster.bucket_repl_map[src_bkt] = dst_bkt
+                    return f"arn:rustfs:replication::{src_bkt}:{dst_bkt}"
+                if method == "DELETE" and path == "/rustfs/admin/v3/remove-remote-target":
+                    self.cluster.bucket_repl_map.clear()
+                    return {}
+                if method == "PUT" and path == "/rustfs/admin/v3/site-replication/add":
+                    self.cluster.site_repl_enabled = True
+                    return {"success": True}
+                if method == "PUT" and path == "/rustfs/admin/v3/site-replication/remove":
+                    self.cluster.site_repl_enabled = False
+                    return {"status": "ok"}
+                if method == "GET" and path == "/rustfs/admin/v3/site-replication/status":
+                    return {"enabled": True, "Metrics": {"failedCount": 0}}
+                return self.admin(path)
+
+            def admin(self, path: str, **_kwargs: object) -> dict:
                 self.admin_calls += 1
                 if path.endswith("/scanner/status"):
                     if self.admin_calls == 1:
-                        return _make_scanner_status(base=0, checked=5, queued=1, executed=1)
-                    return _make_scanner_status(base=0, checked=35, queued=10, executed=10)
-                # /datausageinfo
-                cyc = 2 if self.admin_calls <= 2 else 5
+                        st = _make_scanner_status(base=0, checked=5, queued=1, executed=1)
+                        st.update({"leader_epoch": self.epoch, "scanner_cycle": self.cycle})
+                        return st
+                    st = _make_scanner_status(
+                        base=0,
+                        checked=35,
+                        queued=10,
+                        executed=10,
+                        failed=(1 if self.cluster.current_case == "scanner.all-in-one.cross-feature-races" else 0),
+                    )
+                    st.update(
+                        {
+                            "leader_epoch": self.epoch,
+                            "scanner_cycle": self.cycle,
+                            "checkpoint_resumed": self.epoch > 1,
+                        }
+                    )
+                    return st
+                # /datausageinfo: first call establishes post-mutation fence; subsequent polls advance scanner cycle.
+                self.usage_polls += 1
+                if self.usage_polls >= 2:
+                    self.cluster.propagate_background_duties()
+                    self.cycle += 2
                 buckets_usage = {}
                 for bkt, vers in self.buckets.items():
                     dms = self.markers.get(bkt, [])
+                    dm_latest = {m["Key"] for m in dms if m.get("IsLatest")}
                     buckets_usage[bkt] = {
                         "size": sum(v["Size"] for v in vers.values()),
-                        "objects_count": len({v["Key"] for v in vers.values()}),
+                        "objects_count": len({v["Key"] for v in vers.values() if v["Key"] not in dm_latest}),
                         "versions_count": len(vers),
                         "delete_markers_count": len(dms),
                         "usage_value_state": "certified",
                         "usage_certification": {
-                            "epoch": 1,
-                            "cycle": cyc,
+                            "epoch": self.epoch,
+                            "cycle": self.cycle,
                             "certified_at": {"secs_since_epoch": 1735689600, "nanos_since_epoch": 0},
                         },
                     }
                 return {
-                    "scanner_cycle": cyc,
-                    "scanner_epoch": 1,
+                    "scanner_cycle": self.cycle,
+                    "scanner_epoch": self.epoch,
                     "usage_snapshot_complete": True,
                     "usage_snapshot_converged": True,
                     "usage_snapshot_partial": False,
@@ -753,11 +970,6 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                     "usage_snapshot_pending_buckets": [],
                     "buckets_usage": buckets_usage,
                 }
-
-        clients: dict[str, FakeS3AdminClient] = {}
-
-        def make_client(eps: tuple[str, ...], _adm: tuple[str, ...]) -> FakeS3AdminClient:
-            return clients.setdefault(eps[0], FakeS3AdminClient())
 
         journal_lines = "\n".join(
             json.dumps(ev)
@@ -809,24 +1021,75 @@ class EndToEndReceiptGateTests(unittest.TestCase):
             ]
         )
 
-        def fake_ssh(_node: str, cmd: str) -> dict:
-            if "journalctl" in cmd:
-                return {"stdout": journal_lines}
-            return {"stdout": "FLIPPED\n"}
+        # Exercise all 3 canonical cases through LiveAllInOneDriver!
+        for case_id in ALL_IN_ONE_CASES:
+            with self.subTest(case_id=case_id):
+                cluster = FakeClusterState()
+                cluster.current_case = case_id  # type: ignore[attr-defined]
+                lease_outcomes: list[str] = []
 
-        ev = Evidence(self.root / "live-driver-ev")
-        driver = LiveAllInOneDriver(
+                def make_client(eps: tuple[str, ...], _adm: tuple[str, ...]) -> FakeS3AdminClient:
+                    if eps[0] not in cluster.sites:
+                        cluster.sites[eps[0]] = FakeS3AdminClient(eps[0], cluster)
+                    return cluster.sites[eps[0]]
+
+                def fake_ssh(_node: str, cmd: str) -> dict:
+                    if "journalctl" in cmd:
+                        return {"exit_code": 0, "timed_out": False, "stdout": journal_lines}
+                    if "systemctl restart rustfs" in cmd:
+                        site_a = cluster.sites[topo.site_a.endpoints[0]]
+                        site_a.epoch += 1
+                        site_a.cycle += 1
+                        return {"exit_code": 0, "timed_out": False, "stdout": ""}
+                    if "SHARDS=" in cmd:
+                        return {"exit_code": 0, "timed_out": False, "stdout": "SHARDS=4 CORRUPT=0\n"}
+                    if "FLIPPED" in cmd:
+                        return {"exit_code": 0, "timed_out": False, "stdout": "FLIPPED\n"}
+                    return {"exit_code": 0, "timed_out": False, "stdout": ""}
+
+                class TrackingLease(FleetLease):
+                    def finish(self, cleanup_outcome: str) -> dict:
+                        lease_outcomes.append(cleanup_outcome)
+                        return super().finish(cleanup_outcome)
+
+                ev = Evidence(self.root / f"live-driver-{case_id}")
+                driver = LiveAllInOneDriver(
+                    topo,
+                    ev,
+                    poll_interval=0.0,
+                    compliance_retention_seconds=5.0,
+                    clock_fn=lambda: cluster.clock,
+                    sleep_fn=lambda s: setattr(cluster, "clock", cluster.clock + s),
+                    client_factory=make_client,
+                    ssh_runner=fake_ssh,
+                    lease_factory=lambda sp, rp: TrackingLease(sp, receipt_path=rp),
+                )
+                obs = driver.run_case(case_id)
+                self.assertEqual(lease_outcomes, ["success"], "lease.finish must be called once with success")
+                self.assertGreaterEqual(cluster.wide_max_keys_seen, 65)
+                self.assertIn(("PUT", "/rustfs/admin/v3/tier"), cluster.admin_ops)
+                self.assertIn(("PUT", "/rustfs/admin/v3/set-remote-target"), cluster.admin_ops)
+                self.assertIn(("PUT", "/rustfs/admin/v3/site-replication/add"), cluster.admin_ops)
+                self.assertEqual(obs["cleanup"]["status"], "PASS")
+                self.assertTrue(obs["bitrot_propagated_objects"][0]["transitioned_to_tier"])
+                self.assertTrue(obs["bitrot_propagated_objects"][0]["replicated_to_site_b"])
+                evaluated = evaluate_case_oracles(case_id, obs)
+                self.assertTrue(evaluated["passed"], evaluated["violations"])
+
+        # Verify failed bitrot injection raises ProbeError instead of being masked!
+        cluster_fail = FakeClusterState()
+        cluster_fail.current_case = "scanner.all-in-one.steady-convergence"  # type: ignore[attr-defined]
+        fail_driver = LiveAllInOneDriver(
             topo,
-            ev,
+            Evidence(self.root / "live-driver-bitrot-fail"),
             poll_interval=0.0,
-            client_factory=make_client,
-            ssh_runner=fake_ssh,
+            client_factory=lambda eps, _adm: cluster_fail.sites.setdefault(
+                eps[0], FakeS3AdminClient(eps[0], cluster_fail)
+            ),
+            ssh_runner=lambda _node, _cmd: {"exit_code": 1, "timed_out": False, "stdout": ""},
         )
-        obs = driver.run_case("scanner.all-in-one.cross-feature-races")
-        self.assertTrue(obs["cleanup"]["lease_released"])
-        self.assertEqual(obs["cleanup"]["status"], "PASS")
-        evaluated = evaluate_case_oracles("scanner.all-in-one.cross-feature-races", obs)
-        self.assertTrue(evaluated["passed"], evaluated["violations"])
+        with self.assertRaisesRegex(ProbeError, "Failed to inject single-shard silent bitrot"):
+            fail_driver.run_case("scanner.all-in-one.steady-convergence")
 
 
 if __name__ == "__main__":

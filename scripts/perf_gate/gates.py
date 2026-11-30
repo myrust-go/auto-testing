@@ -6,7 +6,12 @@ from dataclasses import asdict, dataclass
 import math
 from typing import Any, Mapping, Sequence
 
-from .telemetry import SCANNER_WORK_SOURCES, parse_datausageinfo, parse_scanner_status
+from .telemetry import (
+    SCANNER_WORK_SOURCES,
+    _is_finite_number,
+    parse_datausageinfo,
+    parse_scanner_status,
+)
 
 ABBA_GROUP_ORDER: tuple[str, ...] = ("A", "B", "C", "C", "B", "A")
 SPEED_PROFILES: tuple[str, ...] = ("slowest", "slow", "default", "fast", "fastest")
@@ -92,16 +97,43 @@ def linear_regression_slope(xs: Sequence[float], ys: Sequence[float]) -> dict[st
     return {"slope": slope, "intercept": intercept, "r_squared": r_squared}
 
 
+def _finite_float(
+    value: Any,
+    label: str,
+    failures: list[str],
+    *,
+    allow_negative: bool = False,
+) -> float | None:
+    if isinstance(value, bool) or value is None:
+        failures.append(f"{label}: missing or invalid metric {value!r}")
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        failures.append(f"{label}: non-numeric metric {value!r}")
+        return None
+    if not math.isfinite(parsed):
+        failures.append(f"{label}: non-finite metric {value!r}")
+        return None
+    if not allow_negative and parsed < 0.0:
+        failures.append(f"{label}: negative metric {parsed}")
+        return None
+    return parsed
+
+
 def _workload_key(item: Mapping[str, Any]) -> str:
     return f"{item.get('method', 'unknown')}:{item.get('object_size', 'default')}"
 
 
-def _throughput_value(item: Mapping[str, Any]) -> float:
+def _throughput_value(item: Mapping[str, Any], failures: list[str], context: str) -> float | None:
     # LIST workloads have negligible payload bytes so ops/s is the primary throughput metric.
+    ops = _finite_float(item.get("ops_per_sec", 0.0), f"{context} ops_per_sec", failures)
     if str(item.get("method", "")).lower() == "list":
-        return float(item.get("ops_per_sec", 0.0))
-    mib_s = float(item.get("throughput_mib_s", 0.0))
-    return mib_s if mib_s > 0 else float(item.get("ops_per_sec", 0.0))
+        return ops
+    mib_s = _finite_float(item.get("throughput_mib_s", 0.0), f"{context} throughput_mib_s", failures)
+    if mib_s is None or ops is None:
+        return None
+    return mib_s if mib_s > 0 else ops
 
 
 def _check_disk_io_budgets(
@@ -112,12 +144,23 @@ def _check_disk_io_budgets(
 ) -> tuple[list[str], list[dict[str, Any]]]:
     failures: list[str] = []
     checks: list[dict[str, Any]] = []
+    if not disk_budgets:
+        failures.append(f"{context}: missing per-disk ScannerDiskIoBudgetStatus entries (empty disk_io_budget)")
+        return failures, checks
     for disk in disk_budgets:
         name = str(disk.get("disk", "unknown"))
-        iops_lim = float(disk.get("iops_limit", 0.0))
-        iops_obs = float(disk.get("observed_iops", 0.0))
-        bps_lim = float(disk.get("bytes_per_sec_limit", 0.0))
-        bps_obs = float(disk.get("observed_bytes_per_sec", 0.0))
+        iops_lim = _finite_float(disk.get("iops_limit", 0.0), f"{context} disk {name} iops_limit", failures)
+        iops_obs = _finite_float(disk.get("observed_iops", 0.0), f"{context} disk {name} observed_iops", failures)
+        bps_lim = _finite_float(
+            disk.get("bytes_per_sec_limit", 0.0), f"{context} disk {name} bytes_per_sec_limit", failures
+        )
+        bps_obs = _finite_float(
+            disk.get("observed_bytes_per_sec", 0.0), f"{context} disk {name} observed_bytes_per_sec", failures
+        )
+        if None in (iops_lim, iops_obs, bps_lim, bps_obs):
+            checks.append({"disk": name, "passed": False})
+            continue
+        assert iops_lim is not None and iops_obs is not None and bps_lim is not None and bps_obs is not None
         iops_ratio = (iops_obs / iops_lim) if iops_lim > 0 else 0.0
         bps_ratio = (bps_obs / bps_lim) if bps_lim > 0 else 0.0
         ok = True
@@ -164,36 +207,54 @@ def compare_historical_baseline(
     )
     failures: list[str] = []
     comparisons: dict[str, dict[str, Any]] = {}
+    matched_keys = 0
     for key, curr in current_mode_c.items():
         ref = base_workloads.get(key) if isinstance(base_workloads, Mapping) else None
         if not isinstance(ref, Mapping):
             continue
-        ref_tput = float(ref.get("throughput", ref.get("throughput_mib_s", 0.0)))
-        curr_tput = float(curr.get("throughput", 0.0))
-        ref_p99 = float(ref.get("p99_ms", 0.0))
-        curr_p99 = float(curr.get("p99_ms", 0.0))
-        tput_ratio = (curr_tput / ref_tput) if ref_tput > 0 else 1.0
-        p99_ratio = (curr_p99 / ref_p99) if ref_p99 > 0 else 1.0
+        matched_keys += 1
+        ref_tput = _finite_float(
+            ref.get("throughput", ref.get("throughput_mib_s")),
+            f"historical baseline {key} throughput",
+            failures,
+        )
+        curr_tput = _finite_float(curr.get("throughput"), f"current Mode C {key} throughput", failures)
+        ref_p99 = _finite_float(ref.get("p99_ms"), f"historical baseline {key} p99_ms", failures)
+        curr_p99 = _finite_float(curr.get("p99_ms"), f"current Mode C {key} p99_ms", failures)
+        if None in (ref_tput, curr_tput, ref_p99, curr_p99):
+            comparisons[key] = {"passed": False}
+            continue
+        assert ref_tput is not None and curr_tput is not None and ref_p99 is not None and curr_p99 is not None
         ok = True
-        if ref_tput > 0 and tput_ratio < (1.0 - max_tput_drop):
+        if ref_tput <= 0 or ref_p99 <= 0:
             ok = False
-            failures.append(
-                f"historical regression on {key}: throughput ratio {tput_ratio:.3f} < {1.0 - max_tput_drop:.3f}"
-            )
-        if ref_p99 > 0 and p99_ratio > max_p99_ratio:
-            ok = False
-            failures.append(
-                f"historical regression on {key}: P99 ratio {p99_ratio:.3f}x > {max_p99_ratio:.3f}x"
-            )
+            failures.append(f"historical baseline {key}: non-positive reference throughput or p99_ms")
+            tput_ratio = 0.0
+            p99_ratio = float("inf")
+        else:
+            tput_ratio = curr_tput / ref_tput
+            p99_ratio = curr_p99 / ref_p99
+            if tput_ratio < (1.0 - max_tput_drop):
+                ok = False
+                failures.append(
+                    f"historical regression on {key}: throughput ratio {tput_ratio:.3f} < {1.0 - max_tput_drop:.3f}"
+                )
+            if p99_ratio > max_p99_ratio:
+                ok = False
+                failures.append(
+                    f"historical regression on {key}: P99 ratio {p99_ratio:.3f}x > {max_p99_ratio:.3f}x"
+                )
         comparisons[key] = {
             "baseline_throughput": ref_tput,
             "current_throughput": curr_tput,
-            "throughput_ratio": tput_ratio,
+            "throughput_ratio": tput_ratio if _is_finite_number(tput_ratio) else None,
             "baseline_p99_ms": ref_p99,
             "current_p99_ms": curr_p99,
-            "p99_ratio": p99_ratio,
+            "p99_ratio": p99_ratio if _is_finite_number(p99_ratio) else None,
             "passed": ok,
         }
+    if matched_keys == 0:
+        failures.append("historical baseline matched zero workload keys")
     return {
         "baseline_release": historical_baseline.get("release", "unknown"),
         "passed": not failures,
@@ -261,30 +322,62 @@ def evaluate_abba_matrix(
             continue
         for wl in phase.get("workloads") or []:
             key = _workload_key(wl)
-            by_mode_workloads[mode].setdefault(key, []).append(wl)
-            err_rate = float(wl.get("error_rate", 0.0))
-            err_cnt = int(wl.get("error_count", 0))
-            if err_rate > limits.max_error_rate or err_cnt > 0:
+            ctx = f"Mode {mode} phase {phase.get('phase')} {key}"
+            err_rate = _finite_float(wl.get("error_rate", 0.0), f"{ctx} error_rate", throughput_failures)
+            err_cnt_f = _finite_float(wl.get("error_count", 0), f"{ctx} error_count", throughput_failures)
+            http_503_f = _finite_float(wl.get("http_503_count", 0), f"{ctx} http_503_count", throughput_failures)
+            tput_check = _throughput_value(wl, throughput_failures, ctx)
+            lat_map = wl.get("latency_ms") if isinstance(wl.get("latency_ms"), Mapping) else {}
+            lat_vals = [
+                _finite_float(lat_map.get(pk), f"{ctx} latency_ms.{pk}", latency_failures)
+                for pk in ("p50", "p90", "p95", "p99", "p999")
+            ]
+            if err_rate is not None and err_cnt_f is not None:
+                err_cnt = int(err_cnt_f)
+                if err_rate > limits.max_error_rate or err_cnt > 0:
+                    throughput_failures.append(
+                        f"{ctx}: non-zero error rate (errors={err_cnt}, rate={err_rate:.4f})"
+                    )
+            if http_503_f is not None and int(http_503_f) > 0:
                 throughput_failures.append(
-                    f"Mode {mode} phase {phase.get('phase')} {key}: non-zero error rate "
-                    f"(errors={err_cnt}, rate={err_rate:.4f})"
+                    f"{ctx}: namespace_lock_timeout/HTTP 503 observed"
                 )
-            if int(wl.get("http_503_count", 0)) > 0:
-                throughput_failures.append(
-                    f"Mode {mode} phase {phase.get('phase')} {key}: namespace_lock_timeout/HTTP 503 observed"
-                )
+            if tput_check is not None and all(v is not None for v in lat_vals):
+                by_mode_workloads[mode].setdefault(key, []).append(wl)
 
         host = phase.get("host_telemetry") or {}
         if "cpu_pct_of_host" in host:
-            by_mode_cpu[mode].append(float(host["cpu_pct_of_host"]))
+            cpu_v = _finite_float(
+                host["cpu_pct_of_host"],
+                f"Mode {mode} phase {phase.get('phase')} cpu_pct_of_host",
+                telemetry_failures,
+            )
+            if cpu_v is not None:
+                by_mode_cpu[mode].append(cpu_v)
         if "rss_mib" in host:
-            by_mode_rss[mode].append(float(host["rss_mib"]))
+            rss_v = _finite_float(
+                host["rss_mib"],
+                f"Mode {mode} phase {phase.get('phase')} rss_mib",
+                telemetry_failures,
+            )
+            if rss_v is not None and rss_v > 0:
+                by_mode_rss[mode].append(rss_v)
+            elif rss_v == 0.0:
+                telemetry_failures.append(
+                    f"Mode {mode} phase {phase.get('phase')}: non-positive host rss_mib (0.0)"
+                )
 
         if mode == "C":
             before_raw = phase.get("scanner_status_before") or {}
             after_raw = phase.get("scanner_status_after") or phase.get("scanner_status") or {}
-            before_st = parse_scanner_status(before_raw) if before_raw else None
-            after_st = parse_scanner_status(after_raw)
+            try:
+                before_st = parse_scanner_status(before_raw) if before_raw else None
+                after_st = parse_scanner_status(after_raw)
+            except ValueError as exc:
+                telemetry_failures.append(
+                    f"Mode C group={phase.get('group')} phase={phase.get('phase')}: invalid scanner status ({exc})"
+                )
+                continue
             obj_delta = after_st["objects_scanned"] - (before_st["objects_scanned"] if before_st else 0)
             mode_c_objects_scanned += max(0, obj_delta)
 
@@ -292,7 +385,14 @@ def evaluate_abba_matrix(
                 a_src = after_st["work_sources"][src]
                 b_src = before_st["work_sources"][src] if before_st else {"checked": 0, "queued": 0, "executed": 0, "failed": 0, "missed": 0}
                 for field in ("checked", "queued", "executed", "failed", "missed"):
-                    mode_c_source_totals[src][field] += max(0, a_src[field] - b_src[field])
+                    diff = a_src[field] - b_src[field]
+                    if diff < 0:
+                        telemetry_failures.append(
+                            f"Mode C group={phase.get('group')} phase={phase.get('phase')}: "
+                            f"ScannerWorkSource '{src}' {field} regressed ({b_src[field]} -> {a_src[field]})"
+                        )
+                    else:
+                        mode_c_source_totals[src][field] += diff
 
             pacing = after_st["pacing_pressure"]
             b_pacing = before_st["pacing_pressure"] if before_st else {"throttle_sleep_events": 0, "disk_io_budget_wait_events": 0}
@@ -336,7 +436,7 @@ def evaluate_abba_matrix(
         def _agg(rows: Sequence[Mapping[str, Any]]) -> dict[str, float]:
             n = float(len(rows))
             return {
-                "throughput": sum(_throughput_value(r) for r in rows) / n,
+                "throughput": sum(_throughput_value(r, [], key) or 0.0 for r in rows) / n,
                 "ops_per_sec": sum(float(r.get("ops_per_sec", 0.0)) for r in rows) / n,
                 "p50_ms": sum(float(r["latency_ms"]["p50"]) for r in rows) / n,
                 "p90_ms": sum(float(r["latency_ms"]["p90"]) for r in rows) / n,
@@ -405,6 +505,11 @@ def evaluate_abba_matrix(
 
     # 3. Host CPU and RSS overhead checks (Mode B vs A, Mode C vs A).
     resource_summary: dict[str, Any] = {}
+    for req_mode in ("A", "B", "C"):
+        if not by_mode_cpu[req_mode]:
+            telemetry_failures.append(f"missing host CPU telemetry for Mode {req_mode}")
+        if not by_mode_rss[req_mode]:
+            telemetry_failures.append(f"missing host RSS telemetry for Mode {req_mode}")
     if by_mode_cpu["A"] and by_mode_cpu["B"]:
         cpu_b_delta = (sum(by_mode_cpu["B"]) / len(by_mode_cpu["B"])) - (sum(by_mode_cpu["A"]) / len(by_mode_cpu["A"]))
         resource_summary["cpu_delta_pct_b_vs_a"] = cpu_b_delta
@@ -434,10 +539,12 @@ def evaluate_abba_matrix(
                 f"Mode C active RSS delta {rss_c_delta:.1f} MiB > {limits.max_rss_delta_mib_active:.1f} MiB"
             )
 
-    # 4. Anti-Vacuity Gate: ALL 6 ScannerWorkSources MUST perform real work in Mode C!
+    # 4. Anti-Vacuity Gate: ALL 6 ScannerWorkSources MUST perform real work in Mode C with zero failed/missed!
     vacuous_sources: list[str] = []
     if mode_c_objects_scanned <= 0:
         telemetry_failures.append("vacuous-idle-scanner: Mode C scanned 0 objects")
+    if not mode_c_disk_checks:
+        telemetry_failures.append("missing per-disk I/O budget checks across Mode C phases")
     for src in SCANNER_WORK_SOURCES:
         row = mode_c_source_totals[src]
         if row["checked"] <= 0 or (row["queued"] + row["executed"]) <= 0:
@@ -445,6 +552,14 @@ def evaluate_abba_matrix(
             telemetry_failures.append(
                 f"vacuous-idle-scanner: Mode C ScannerWorkSource '{src}' had no active work "
                 f"(checked={row['checked']}, queued={row['queued']}, executed={row['executed']})"
+            )
+        if row["failed"] != 0:
+            telemetry_failures.append(
+                f"Mode C ScannerWorkSource '{src}' recorded failed={row['failed']} (expected 0)"
+            )
+        if row["missed"] != 0:
+            telemetry_failures.append(
+                f"Mode C ScannerWorkSource '{src}' recorded missed={row['missed']} (expected 0)"
             )
 
     # 5. Throttling activity proof under foreground load.
@@ -504,6 +619,8 @@ def evaluate_speed_budget_compliance(
 
     limits = thresholds or PerfGateThresholds()
     media_norm = media.strip().lower()
+    if media_norm not in {"flash", "hdd"}:
+        raise ValueError(f"unsupported media class: {media!r}; expected 'flash' or 'hdd'")
     max_p99_c = limits.max_p99_ratio_c_over_a_hdd if media_norm == "hdd" else limits.max_p99_ratio_c_over_a_flash
 
     monotonicity_failures: list[str] = []
@@ -527,18 +644,25 @@ def evaluate_speed_budget_compliance(
         row = by_speed.get(profile)
         if row is None:
             continue
-        rate = float(row.get("scan_objects_per_sec", 0.0))
-        if rate <= 0:
-            monotonicity_failures.append(f"speed '{profile}' recorded non-positive scan rate {rate}")
-        elif prev_rate is not None and rate <= prev_rate:
-            monotonicity_failures.append(
-                f"non-monotonic scanner throughput: {prev_name} ({prev_rate:.2f} obj/s) >= "
-                f"{profile} ({rate:.2f} obj/s)"
-            )
-        rates.append({"speed": profile, "scan_objects_per_sec": rate})
-        prev_rate, prev_name = rate, profile
+        rate = _finite_float(
+            row.get("scan_objects_per_sec"), f"speed '{profile}' scan_objects_per_sec", monotonicity_failures
+        )
+        if rate is not None:
+            if rate <= 0:
+                monotonicity_failures.append(f"speed '{profile}' recorded non-positive scan rate {rate}")
+            elif prev_rate is not None and rate <= prev_rate:
+                monotonicity_failures.append(
+                    f"non-monotonic scanner throughput: {prev_name} ({prev_rate:.2f} obj/s) >= "
+                    f"{profile} ({rate:.2f} obj/s)"
+                )
+            rates.append({"speed": profile, "scan_objects_per_sec": rate})
+            prev_rate, prev_name = rate, profile
 
-        status = parse_scanner_status(row.get("scanner_status") or {})
+        try:
+            status = parse_scanner_status(row.get("scanner_status") or {})
+        except ValueError as exc:
+            budget_failures.append(f"speed={profile}: invalid scanner_status ({exc})")
+            continue
         b_fails, _ = _check_disk_io_budgets(
             status["disk_io_budget"],
             limits.max_disk_io_budget_ratio,
@@ -551,8 +675,12 @@ def evaluate_speed_budget_compliance(
         for disk_entry in status["disk_io_budget"]:
             dev = disk_entry["disk"]
             if dev in diskstats and disk_entry["iops_limit"] > 0:
-                host_iops = float(diskstats[dev].get("total_iops", 0.0))
-                if host_iops > 0 and disk_entry["observed_iops"] > 0:
+                host_iops = _finite_float(
+                    diskstats[dev].get("total_iops", 0.0),
+                    f"speed={profile} disk {dev} diskstats total_iops",
+                    budget_failures,
+                )
+                if host_iops is not None and host_iops > 0 and disk_entry["observed_iops"] > 0:
                     # Background scanner IOPS must never exceed host total IOPS by more than measurement slack.
                     if disk_entry["observed_iops"] > host_iops * 1.25:
                         budget_failures.append(
@@ -566,18 +694,23 @@ def evaluate_speed_budget_compliance(
                 pacing["last_cycle_disk_io_budget_wait_ratio"]
                 + pacing["last_cycle_throttle_sleep_ratio"]
             )
-            if throttle_ratio <= 0.0:
+            if not _is_finite_number(throttle_ratio) or throttle_ratio <= 0.0:
                 yield_failures.append(
                     f"speed='{profile}' did not yield under foreground load "
-                    f"(wait_ratio + sleep_ratio == {throttle_ratio:.4f})"
+                    f"(wait_ratio + sleep_ratio == {throttle_ratio})"
                 )
-            fg_p99_ratio = float(row.get("foreground_p99_ratio", 0.0))
-            if fg_p99_ratio <= 0.0:
-                yield_failures.append(f"speed='{profile}' missing foreground_p99_ratio observation")
-            elif fg_p99_ratio > max_p99_c:
-                yield_failures.append(
-                    f"speed='{profile}' foreground P99 ratio {fg_p99_ratio:.3f}x > {max_p99_c:.2f}x ({media_norm})"
-                )
+            fg_p99_ratio = _finite_float(
+                row.get("foreground_p99_ratio"),
+                f"speed='{profile}' foreground_p99_ratio",
+                yield_failures,
+            )
+            if fg_p99_ratio is not None:
+                if fg_p99_ratio <= 0.0:
+                    yield_failures.append(f"speed='{profile}' missing foreground_p99_ratio observation")
+                elif fg_p99_ratio > max_p99_c:
+                    yield_failures.append(
+                        f"speed='{profile}' foreground P99 ratio {fg_p99_ratio:.3f}x > {max_p99_c:.2f}x ({media_norm})"
+                    )
 
     all_failures = monotonicity_failures + budget_failures + yield_failures
     return {
@@ -624,36 +757,96 @@ def evaluate_soak_stability(
 
     # 1. Per-node RSS linear regression slope (MiB/h) and FD stability.
     node_series: dict[str, list[tuple[float, float, int]]] = {}
+    sample_hours: list[float] = []
     cycle_durations: list[float] = []
     p99_series: list[float] = []
     p999_series: list[float] = []
     total_fg_errors = 0
     max_queue_depths = {"mrf_depth": 0, "ilm_depth": 0, "replication_depth": 0}
 
-    for row in samples:
-        hour = float(row.get("elapsed_hours", 0.0))
-        for node, metrics in (row.get("nodes") or {}).items():
-            node_series.setdefault(str(node), []).append(
-                (hour, float(metrics.get("rss_mib", 0.0)), int(metrics.get("fd_count", 0)))
+    for sample_idx, row in enumerate(samples):
+        hour = _finite_float(row.get("elapsed_hours"), f"soak sample #{sample_idx} elapsed_hours", drift_failures)
+        if hour is None:
+            continue
+        sample_hours.append(hour)
+        node_errors = row.get("node_errors")
+        if node_errors:
+            leak_failures.append(
+                f"soak sample #{sample_idx} ({hour:.2f}h) recorded node scrape error(s): {node_errors}"
             )
+        raw_nodes = row.get("nodes") or {}
+        if not isinstance(raw_nodes, Mapping) or not raw_nodes:
+            if not node_errors:
+                leak_failures.append(f"soak sample #{sample_idx} ({hour:.2f}h) missing per-node telemetry")
+        else:
+            for node, metrics in raw_nodes.items():
+                if not isinstance(metrics, Mapping) or "error" in metrics:
+                    leak_failures.append(
+                        f"node {node} sample #{sample_idx} ({hour:.2f}h) scrape error: "
+                        f"{(metrics or {}).get('error') if isinstance(metrics, Mapping) else metrics!r}"
+                    )
+                    continue
+                rss_v = _finite_float(
+                    metrics.get("rss_mib"), f"node {node} sample #{sample_idx} rss_mib", leak_failures
+                )
+                fd_v = _finite_float(
+                    metrics.get("fd_count"), f"node {node} sample #{sample_idx} fd_count", leak_failures
+                )
+                if rss_v is None or fd_v is None:
+                    continue
+                if rss_v <= 0.0:
+                    leak_failures.append(
+                        f"node {node} sample #{sample_idx} ({hour:.2f}h) recorded non-positive rss_mib={rss_v}"
+                    )
+                    continue
+                node_series.setdefault(str(node), []).append((hour, rss_v, int(fd_v)))
         if "cycle_duration_seconds" in row:
-            cycle_durations.append(float(row["cycle_duration_seconds"]))
+            cyc_v = _finite_float(
+                row["cycle_duration_seconds"], f"soak sample #{sample_idx} cycle_duration_seconds", drift_failures
+            )
+            if cyc_v is not None:
+                cycle_durations.append(cyc_v)
         if "p99_ms" in row:
-            p99_series.append(float(row["p99_ms"]))
+            p99_v = _finite_float(row["p99_ms"], f"soak sample #{sample_idx} p99_ms", drift_failures)
+            if p99_v is not None:
+                p99_series.append(p99_v)
         if "p999_ms" in row:
-            p999_series.append(float(row["p999_ms"]))
-        total_fg_errors += int(row.get("foreground_errors", 0))
+            p999_v = _finite_float(row["p999_ms"], f"soak sample #{sample_idx} p999_ms", drift_failures)
+            if p999_v is not None:
+                p999_series.append(p999_v)
+        fg_err_v = _finite_float(
+            row.get("foreground_errors", 0), f"soak sample #{sample_idx} foreground_errors", drift_failures
+        )
+        if fg_err_v is not None:
+            total_fg_errors += int(fg_err_v)
         queues = row.get("queues") or {}
         for qk in max_queue_depths:
-            max_queue_depths[qk] = max(max_queue_depths[qk], int(queues.get(qk, 0)))
+            q_v = _finite_float(queues.get(qk, 0), f"soak sample #{sample_idx} queues.{qk}", drift_failures)
+            if q_v is not None:
+                max_queue_depths[qk] = max(max_queue_depths[qk], int(q_v))
+
+    observed_duration_hours = (max(sample_hours) - min(sample_hours)) if len(sample_hours) >= 2 else 0.0
+    min_required_hours = duration_hours_target * 0.95
+    if observed_duration_hours < min_required_hours:
+        drift_failures.append(
+            f"soak observed duration {observed_duration_hours:.2f}h < required {min_required_hours:.2f}h "
+            f"(95% of {duration_hours_target:.1f}h target)"
+        )
 
     rss_slopes: dict[str, dict[str, float]] = {}
     fd_summary: dict[str, dict[str, float]] = {}
     for node, points in sorted(node_series.items()):
+        if len(points) < 4:
+            leak_failures.append(f"node {node}: insufficient valid soak samples ({len(points)} < 4)")
+            continue
         xs = [pt[0] for pt in points]
         ys_rss = [pt[1] for pt in points]
         fds = [pt[2] for pt in points]
-        reg = linear_regression_slope(xs, ys_rss)
+        try:
+            reg = linear_regression_slope(xs, ys_rss)
+        except ValueError as exc:
+            leak_failures.append(f"node {node}: RSS linear regression failed ({exc})")
+            continue
         rss_slopes[node] = reg
         if reg["slope"] > limits.max_soak_rss_slope_mib_per_hour:
             leak_failures.append(
@@ -703,21 +896,42 @@ def evaluate_soak_stability(
             drift_failures.append(f"soak queue {qk} grew unbounded ({depth} > {limits.max_soak_queue_depth})")
 
     # 3. Anti-Vacuity across all 6 sources & final certified usage.
-    before_st = parse_scanner_status(soak_data.get("scanner_status_before") or {})
-    after_st = parse_scanner_status(soak_data.get("scanner_status_after") or {})
-    for src in SCANNER_WORK_SOURCES:
-        c_delta = after_st["work_sources"][src]["checked"] - before_st["work_sources"][src]["checked"]
-        act_delta = (
-            (after_st["work_sources"][src]["queued"] + after_st["work_sources"][src]["executed"])
-            - (before_st["work_sources"][src]["queued"] + before_st["work_sources"][src]["executed"])
-        )
-        if c_delta <= 0 or act_delta <= 0:
-            certification_failures.append(
-                f"vacuous-soak: ScannerWorkSource '{src}' did not advance during soak "
-                f"(checked_delta={c_delta}, active_delta={act_delta})"
-            )
+    try:
+        before_st = parse_scanner_status(soak_data.get("scanner_status_before") or {})
+        after_st = parse_scanner_status(soak_data.get("scanner_status_after") or {})
+    except ValueError as exc:
+        certification_failures.append(f"invalid soak scanner_status telemetry: {exc}")
+        before_st = None
+        after_st = None
 
-    final_usage = parse_datausageinfo(soak_data.get("final_datausageinfo") or {})
+    if before_st is not None and after_st is not None:
+        for src in SCANNER_WORK_SOURCES:
+            c_delta = after_st["work_sources"][src]["checked"] - before_st["work_sources"][src]["checked"]
+            act_delta = (
+                (after_st["work_sources"][src]["queued"] + after_st["work_sources"][src]["executed"])
+                - (before_st["work_sources"][src]["queued"] + before_st["work_sources"][src]["executed"])
+            )
+            failed_delta = after_st["work_sources"][src]["failed"] - before_st["work_sources"][src]["failed"]
+            missed_delta = after_st["work_sources"][src]["missed"] - before_st["work_sources"][src]["missed"]
+            if c_delta <= 0 or act_delta <= 0:
+                certification_failures.append(
+                    f"vacuous-soak: ScannerWorkSource '{src}' did not advance during soak "
+                    f"(checked_delta={c_delta}, active_delta={act_delta})"
+                )
+            if failed_delta != 0:
+                certification_failures.append(
+                    f"soak ScannerWorkSource '{src}' recorded failed_delta={failed_delta} (expected 0)"
+                )
+            if missed_delta != 0:
+                certification_failures.append(
+                    f"soak ScannerWorkSource '{src}' recorded missed_delta={missed_delta} (expected 0)"
+                )
+
+    try:
+        final_usage = parse_datausageinfo(soak_data.get("final_datausageinfo") or {})
+    except ValueError as exc:
+        certification_failures.append(f"invalid final /datausageinfo payload: {exc}")
+        final_usage = {"buckets": {}, "all_certified": False, "complete": False, "converged": False}
     if not final_usage["buckets"]:
         certification_failures.append("missing final /datausageinfo bucket certification snapshot")
     elif not final_usage["all_certified"] or not final_usage["complete"] or not final_usage["converged"]:

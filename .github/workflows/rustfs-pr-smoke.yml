@@ -114,11 +114,11 @@ jobs:
             -e RUSTFS_SCANNER_BITROT_CYCLE_SECS=0 -e RUSTFS_ILM_DEBUG_DAY_SECS=10 \
             -e RUSTFS_HEAL_ENABLED=true -e RUSTFS_HEAL_AUTO_HEAL_ENABLE=true -e RUSTFS_HEAL_MRF_ENABLE=true \
             -e RUSTFS_SHARD_INTEGRITY_WRITE=true -e RUSTFS_SHARD_INTEGRITY_FLEET_CONFIRMED=true \
-            "${RUSTFS_SMOKE_IMAGE}" /data/disk{1...4}
+            "${RUSTFS_SMOKE_IMAGE}" /data/disk{1..4}
           docker run -d --name rustfs-smoke-site-b -p 19000:9000 \
             -v "${SMOKE_ROOT}/site-b:/data" \
             -e RUSTFS_ACCESS_KEY=rustfsadmin -e RUSTFS_SECRET_KEY=rustfsadmin \
-            "${RUSTFS_SMOKE_IMAGE}" /data/disk{1...2}
+            "${RUSTFS_SMOKE_IMAGE}" /data/disk{1..2}
           docker run -d --name rustfs-smoke-tier -p 19001:9000 \
             -v "${SMOKE_ROOT}/tier:/data" \
             -e RUSTFS_ACCESS_KEY=rustfsadmin -e RUSTFS_SECRET_KEY=rustfsadmin \

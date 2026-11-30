@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -43,18 +44,30 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
 def _as_int(value: Any, default: int = 0) -> int:
     if isinstance(value, bool):
         return default
     if isinstance(value, int):
         return value
     if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite numeric value: {value!r}")
         return int(value)
     if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
         try:
-            return int(float(value.strip()))
+            parsed = float(text)
         except ValueError:
             return default
+        if not math.isfinite(parsed):
+            raise ValueError(f"non-finite numeric value: {value!r}")
+        return int(parsed)
     return default
 
 
@@ -62,12 +75,21 @@ def _as_float(value: Any, default: float = 0.0) -> float:
     if isinstance(value, bool):
         return default
     if isinstance(value, (int, float)):
-        return float(value)
+        parsed = float(value)
+        if not math.isfinite(parsed):
+            raise ValueError(f"non-finite float metric: {value!r}")
+        return parsed
     if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
         try:
-            return float(value.strip())
+            parsed = float(text)
         except ValueError:
             return default
+        if not math.isfinite(parsed):
+            raise ValueError(f"non-finite float metric: {value!r}")
+        return parsed
     return default
 
 
@@ -171,8 +193,14 @@ def compute_process_delta(
 ) -> dict[str, Any]:
     """Compute CPU cores/pct, RSS MiB, FD counts, and /proc/<pid>/io deltas."""
 
-    if elapsed_seconds <= 0:
-        raise ValueError("elapsed_seconds must be positive")
+    if not _is_finite_number(elapsed_seconds) or elapsed_seconds <= 0:
+        raise ValueError("elapsed_seconds must be a finite positive number")
+    if total_host_cores is not None and (
+        isinstance(total_host_cores, bool)
+        or not isinstance(total_host_cores, int)
+        or total_host_cores <= 0
+    ):
+        raise ValueError("total_host_cores must be a positive integer")
     clk_tck = int(before.get("clk_tck") or after.get("clk_tck") or 100)
     tick_delta = int(after["total_ticks"]) - int(before["total_ticks"])
     if tick_delta < 0:
@@ -180,7 +208,7 @@ def compute_process_delta(
     cpu_cores = (tick_delta / clk_tck) / elapsed_seconds
     cpu_pct_of_host = (
         (cpu_cores / total_host_cores) * 100.0
-        if total_host_cores and total_host_cores > 0
+        if total_host_cores is not None
         else cpu_cores * 100.0
     )
 
@@ -252,8 +280,8 @@ def compute_diskstats_delta(
 ) -> dict[str, dict[str, float]]:
     """Compute per-drive read/write IOPS, MB/s (MiB/s), and utilization %."""
 
-    if elapsed_seconds <= 0:
-        raise ValueError("elapsed_seconds must be positive")
+    if not _is_finite_number(elapsed_seconds) or elapsed_seconds <= 0:
+        raise ValueError("elapsed_seconds must be a finite positive number")
     out: dict[str, dict[str, float]] = {}
     for dev, end in after.items():
         if dev not in before:
@@ -326,8 +354,8 @@ def compute_net_dev_delta(
 ) -> dict[str, dict[str, float]]:
     """Compute per-interface RX/TX MiB/s and error/drop deltas."""
 
-    if elapsed_seconds <= 0:
-        raise ValueError("elapsed_seconds must be positive")
+    if not _is_finite_number(elapsed_seconds) or elapsed_seconds <= 0:
+        raise ValueError("elapsed_seconds must be a finite positive number")
     out: dict[str, dict[str, float]] = {}
     for iface, end in after.items():
         if iface not in before:
@@ -554,6 +582,7 @@ class TelemetryCollector:
         node_fetcher: Callable[[str], Mapping[str, Any]] | None = None,
         admin_fetcher: Callable[[], Mapping[str, Any]] | None = None,
         prom_fetcher: Callable[[str], str] | None = None,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.nodes = list(nodes)
         self.output_path = Path(output_path)
@@ -563,6 +592,7 @@ class TelemetryCollector:
         self.node_fetcher = node_fetcher or self._ssh_fetch_node
         self.admin_fetcher = admin_fetcher
         self.prom_fetcher = prom_fetcher
+        self.clock_fn = clock_fn
         self.samples: list[dict[str, Any]] = []
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -570,11 +600,16 @@ class TelemetryCollector:
 
     def _ssh_fetch_node(self, node: str) -> dict[str, Any]:
         remote_script = (
-            "PID=$(pgrep -xo rustfs || pgrep -f 'rustfs ' | head -n1); "
-            "echo '===STAT==='; [ -n \"$PID\" ] && cat /proc/$PID/stat 2>/dev/null || true; "
-            "echo '===STATUS==='; [ -n \"$PID\" ] && cat /proc/$PID/status 2>/dev/null || true; "
-            "echo '===IO==='; [ -n \"$PID\" ] && cat /proc/$PID/io 2>/dev/null || true; "
-            "echo '===FD==='; [ -n \"$PID\" ] && ls /proc/$PID/fd 2>/dev/null | wc -l || echo 0; "
+            "set -euo pipefail; "
+            "SUDO=''; [ \"$(id -u)\" -ne 0 ] && SUDO='sudo -n'; "
+            "PID=$(pgrep -xo rustfs || ps -eo pid=,comm= | awk '$2==\"rustfs\"{print $1; exit}'); "
+            "[ -n \"$PID\" ] || { echo 'rustfs process not found' >&2; exit 3; }; "
+            "echo '===PID==='; echo \"$PID\"; "
+            "echo '===NPROC==='; nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1; "
+            "echo '===STAT==='; cat \"/proc/$PID/stat\"; "
+            "echo '===STATUS==='; cat \"/proc/$PID/status\"; "
+            "echo '===IO==='; $SUDO cat \"/proc/$PID/io\" 2>/dev/null || cat \"/proc/$PID/io\" 2>/dev/null || true; "
+            "echo '===FD==='; ($SUDO ls -1 \"/proc/$PID/fd\" 2>/dev/null || ls -1 \"/proc/$PID/fd\" 2>/dev/null) | wc -l; "
             "echo '===DISKSTATS==='; cat /proc/diskstats 2>/dev/null || true; "
             "echo '===NETDEV==='; cat /proc/net/dev 2>/dev/null || true"
         )
@@ -594,6 +629,11 @@ class TelemetryCollector:
             text=True,
             timeout=20,
         )
+        if completed.returncode != 0:
+            raise RuntimeError(
+                f"SSH telemetry probe failed on {node} (exit={completed.returncode}): "
+                f"{completed.stderr.strip()[:200]}"
+            )
         sections: dict[str, list[str]] = {}
         current = ""
         for line in completed.stdout.splitlines():
@@ -603,6 +643,8 @@ class TelemetryCollector:
             elif current:
                 sections[current].append(line)
 
+        pid_text = "\n".join(sections.get("PID", [])).strip()
+        nproc_text = "\n".join(sections.get("NPROC", [])).strip()
         stat_text = "\n".join(sections.get("STAT", [])).strip()
         status_text = "\n".join(sections.get("STATUS", [])).strip()
         io_text = "\n".join(sections.get("IO", [])).strip()
@@ -610,9 +652,18 @@ class TelemetryCollector:
         disk_text = "\n".join(sections.get("DISKSTATS", []))
         net_text = "\n".join(sections.get("NETDEV", []))
 
+        pid_val = _as_int(pid_text, default=0)
+        nproc_val = _as_int(nproc_text, default=1)
+        if pid_val <= 0 or not stat_text or not status_text:
+            raise RuntimeError(f"missing rustfs PID or /proc telemetry on {node}")
+        if nproc_val <= 0:
+            raise RuntimeError(f"invalid nproc value on {node}: {nproc_text!r}")
+
         return {
-            "proc_stat": parse_proc_stat(stat_text) if stat_text else {},
-            "proc_status": parse_proc_status(status_text) if status_text else {},
+            "pid": pid_val,
+            "nproc": nproc_val,
+            "proc_stat": parse_proc_stat(stat_text),
+            "proc_status": parse_proc_status(status_text),
             "proc_io": parse_proc_io(io_text) if io_text else {},
             "fd_count": _as_int(fd_text),
             "diskstats": parse_proc_diskstats(disk_text, devices=self.devices),
@@ -652,7 +703,7 @@ class TelemetryCollector:
 
         sample = {
             "collected_at": _utc_now(),
-            "monotonic_s": time.monotonic(),
+            "monotonic_s": self.clock_fn(),
             "nodes": node_data,
             "admin": admin_data,
             "prometheus": prom_data,

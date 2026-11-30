@@ -478,8 +478,14 @@ def verify_inv3_worm_supremacy(
             )
         if protection == "LEGAL_HOLD" and item.get("legal_hold_status") != "ON":
             violations.append(f"{ident}: LegalHold status is not ON")
-        if item.get("delete_attempt_rejected") is False:
+        if item.get("delete_attempt_rejected") is not True:
             violations.append(f"{ident}: unprivileged delete attempt was not rejected")
+
+    missing_modes = sorted({"COMPLIANCE", "GOVERNANCE", "LEGAL_HOLD"} - modes_seen)
+    if missing_modes:
+        violations.append(
+            f"INV-3 incomplete: missing required WORM protection mode(s): {', '.join(missing_modes)}"
+        )
 
     return OracleCheckResult(
         invariant="INV-3",
@@ -521,7 +527,16 @@ def verify_inv4_ilm_replication_convergence(
     if not _is_nonneg_int(loop_events) or loop_events > 0:
         violations.append(f"bidirectional site-replication loop detected ({loop_events} loop events)")
 
-    expected_markers = repl.get("expected_replicated_delete_markers") or []
+    expected_markers_raw = repl.get("expected_replicated_delete_markers")
+    if (
+        not isinstance(expected_markers_raw, Sequence)
+        or isinstance(expected_markers_raw, (str, bytes))
+        or len(expected_markers_raw) == 0
+    ):
+        violations.append("INV-4 vacuous: expected_replicated_delete_markers must be non-empty")
+        expected_markers: Sequence[Any] = ()
+    else:
+        expected_markers = expected_markers_raw
     observed_markers = set(repl.get("observed_replicated_delete_markers") or [])
     for marker_key in expected_markers:
         if marker_key not in observed_markers:
@@ -529,12 +544,22 @@ def verify_inv4_ilm_replication_convergence(
 
     site_a_versions = repl.get("site_a_final_versions")
     site_b_versions = repl.get("site_b_final_versions")
-    if site_a_versions is not None and site_b_versions is not None:
-        if sorted(site_a_versions) != sorted(site_b_versions):
-            violations.append(
-                f"bidirectional site-replication final version inventories diverged "
-                f"(site_a={len(site_a_versions)}, site_b={len(site_b_versions)})"
-            )
+    if (
+        not isinstance(site_a_versions, Sequence)
+        or isinstance(site_a_versions, (str, bytes))
+        or not isinstance(site_b_versions, Sequence)
+        or isinstance(site_b_versions, (str, bytes))
+        or len(site_a_versions) == 0
+        or len(site_b_versions) == 0
+    ):
+        violations.append(
+            "INV-4 vacuous: site_a_final_versions and site_b_final_versions must both be non-empty lists"
+        )
+    elif sorted(site_a_versions) != sorted(site_b_versions):
+        violations.append(
+            f"bidirectional site-replication final version inventories diverged "
+            f"(site_a={len(site_a_versions)}, site_b={len(site_b_versions)})"
+        )
 
     return OracleCheckResult(
         invariant="INV-4",
@@ -601,7 +626,22 @@ def verify_inv5_certified_usage_ground_truth(
                 )
 
         bucket_summaries: dict[str, Any] = {}
+        has_nonempty_bucket = False
+        required_truth_fields = ("count", "size", "versions", "markers")
         for bucket, truth in expected_buckets.items():
+            if not isinstance(truth, Mapping):
+                violations.append(f"bucket {bucket}: ground_truth entry is not a mapping")
+                continue
+            missing_fields = [
+                f for f in required_truth_fields if f not in truth or not _is_nonneg_int(truth[f])
+            ]
+            if missing_fields:
+                violations.append(
+                    f"bucket {bucket}: ground_truth missing or invalid required field(s): {', '.join(missing_fields)}"
+                )
+                continue
+            if truth["count"] > 0 and truth["size"] > 0:
+                has_nonempty_bucket = True
             try:
                 view = bucket_view(dict(last_snapshot), bucket)
             except ProbeError as exc:
@@ -617,12 +657,16 @@ def verify_inv5_certified_usage_ground_truth(
                 )
             if not view["converged"]:
                 violations.append(f"bucket {bucket}: snapshot is not complete/converged")
-            for field_name in ("count", "size", "versions", "markers"):
-                if field_name in truth and view.get(field_name) != truth[field_name]:
+            for field_name in required_truth_fields:
+                if view.get(field_name) != truth[field_name]:
                     violations.append(
                         f"bucket {bucket}: {field_name} mismatch "
                         f"(certified={view.get(field_name)}, ground_truth={truth[field_name]})"
                     )
+        if expected_buckets and not has_nonempty_bucket:
+            violations.append(
+                "INV-5 vacuous: at least one bucket must have positive ground-truth object count and size"
+            )
     else:
         bucket_summaries = {}
 
@@ -690,14 +734,31 @@ def verify_inv6_all_sources_anti_starvation(
                 f"(max allowed {max_allowed_failed})"
             )
 
-    # Check leader epoch / cycle monotonicity and checkpoint resume if restart telemetry is present.
+    # Check leader epoch AND scanner cycle monotonicity independently plus checkpoint resume.
     epoch_trace = observations.get("leader_epoch_trace") or []
     for prev, curr in zip(epoch_trace, epoch_trace[1:]):
-        prev_pair = (int(prev.get("leader_epoch", 0)), int(prev.get("scanner_cycle", 0)))
-        curr_pair = (int(curr.get("leader_epoch", 0)), int(curr.get("scanner_cycle", 0)))
-        if curr_pair < prev_pair:
+        prev_epoch = prev.get("leader_epoch")
+        curr_epoch = curr.get("leader_epoch")
+        prev_cycle = prev.get("scanner_cycle")
+        curr_cycle = curr.get("scanner_cycle")
+        if not (
+            _is_nonneg_int(prev_epoch)
+            and _is_nonneg_int(curr_epoch)
+            and _is_nonneg_int(prev_cycle)
+            and _is_nonneg_int(curr_cycle)
+        ):
             violations.append(
-                f"leader_epoch/scanner_cycle regressed from {prev_pair} to {curr_pair}"
+                f"invalid non-integer leader_epoch/scanner_cycle sample: {prev} -> {curr}"
+            )
+            continue
+        if curr_epoch < prev_epoch:
+            violations.append(
+                f"leader_epoch regressed from {prev_epoch} to {curr_epoch}"
+            )
+        if curr_cycle < prev_cycle:
+            violations.append(
+                f"scanner_cycle regressed from {prev_cycle} to {curr_cycle} "
+                f"(leader_epoch {prev_epoch} -> {curr_epoch})"
             )
     if observations.get("lock_timeout_503_count", 0) > 0:
         violations.append(

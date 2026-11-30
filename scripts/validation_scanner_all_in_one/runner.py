@@ -5,17 +5,22 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Mapping
+from urllib import error, parse, request
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -34,6 +39,7 @@ from scripts.validation_scanner_all_in_one.oracles import (
     ALL_IN_ONE_CASES,
     CASE_ASSERTIONS,
     evaluate_case_oracles,
+    normalize_scanner_source_counters,
 )
 from scripts.validation_scanner_all_in_one.topology import (
     FleetLease,
@@ -137,6 +143,9 @@ class LiveAllInOneDriver:
         request_timeout: float = 30.0,
         convergence_timeout: float = 300.0,
         poll_interval: float = 5.0,
+        compliance_retention_seconds: float = 20.0,
+        clock_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
         client_factory: Callable[[tuple[str, ...], tuple[str, ...]], Any] | None = None,
         ssh_runner: Callable[[str, str], dict[str, Any]] | None = None,
         lease_factory: Callable[[TopologySpec, Path], FleetLease] | None = None,
@@ -148,12 +157,43 @@ class LiveAllInOneDriver:
         self.request_timeout = request_timeout
         self.convergence_timeout = convergence_timeout
         self.poll_interval = poll_interval
+        self.compliance_retention_seconds = compliance_retention_seconds
+        self._clock_fn = clock_fn
+        self._sleep_fn = sleep_fn
         self._client_factory = client_factory
         self._ssh_runner = ssh_runner
         self._lease_factory = lease_factory
         self.owned_site_a: set[str] = set()
         self.owned_site_b: set[str] = set()
         self.owned_tier: set[str] = set()
+        self.lock_timeout_503_count = 0
+        self._configured_tier_name: str | None = None
+        self._configured_remote_targets: list[tuple[str, str]] = []
+        self._site_replication_enabled = False
+
+    def _record_503_if_present(self, message: str) -> None:
+        lower = message.lower()
+        if (
+            "http 503" in lower
+            or "serviceunavailable" in lower
+            or "slowdown" in lower
+            or "lock_timeout" in lower
+            or "namespace_lock_timeout" in lower
+        ):
+            self.lock_timeout_503_count += 1
+
+    @staticmethod
+    def _extract_epoch_cycle(snap: Mapping[str, Any]) -> dict[str, int]:
+        epoch_raw = snap.get("leader_epoch")
+        if epoch_raw is None:
+            epoch_raw = snap.get("scanner_epoch")
+        cycle_raw = snap.get("scanner_cycle")
+        if cycle_raw is None:
+            cycle_raw = snap.get("current_cycle")
+        return {
+            "leader_epoch": epoch_raw if isinstance(epoch_raw, int) and not isinstance(epoch_raw, bool) else 0,
+            "scanner_cycle": cycle_raw if isinstance(cycle_raw, int) and not isinstance(cycle_raw, bool) else 0,
+        }
 
     def _make_client(self, endpoints: tuple[str, ...], admin_endpoints: tuple[str, ...]) -> Any:
         if self._client_factory is not None:
@@ -166,6 +206,332 @@ class LiveAllInOneDriver:
             timeout=self.request_timeout,
             region=self.region,
         )
+
+    def _s3_call(self, client: Any, operation: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return client.s3(operation, *args, **kwargs)
+        except ProbeError as exc:
+            self._record_503_if_present(str(exc))
+            raise
+
+    def _admin_request(
+        self,
+        client: Any,
+        method: str,
+        path: str,
+        *,
+        query: str = "",
+        payload: Any | None = None,
+        endpoint_index: int = 0,
+    ) -> Any:
+        verb = method.upper()
+        if hasattr(client, "admin_request"):
+            try:
+                return client.admin_request(
+                    verb, path, query=query, payload=payload, endpoint_index=endpoint_index
+                )
+            except TypeError:
+                return client.admin_request(verb, path, query=query, payload=payload)
+            except ProbeError as exc:
+                self._record_503_if_present(str(exc))
+                raise
+
+        if verb == "GET" and not query and payload is None:
+            try:
+                try:
+                    return client.admin(path, endpoint_index=endpoint_index)
+                except TypeError:
+                    return client.admin(path)
+            except ProbeError as exc:
+                self._record_503_if_present(str(exc))
+                raise
+
+        if not hasattr(client, "admin_endpoints") or not hasattr(client, "http"):
+            # Fallback for simplified mock clients implementing only admin(path).
+            full_path = f"{path}?{query}" if query else path
+            try:
+                return client.admin(full_path)
+            except ProbeError as exc:
+                self._record_503_if_present(str(exc))
+                raise
+
+        body_bytes = b"" if payload is None else json.dumps(payload).encode("utf-8")
+        canonical_query = ""
+        if query:
+            pairs = parse.parse_qsl(query, keep_blank_values=True)
+            canonical_query = "&".join(
+                f"{parse.quote(k, safe='-_.~')}={parse.quote(v, safe='-_.~')}"
+                for k, v in sorted(pairs)
+            )
+        base_url = client.admin_endpoints[endpoint_index]
+        url = base_url + path + (f"?{canonical_query}" if canonical_query else "")
+        now = datetime.now(timezone.utc)
+        stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+        host = parse.urlsplit(base_url).netloc
+        payload_hash = hashlib.sha256(body_bytes).hexdigest()
+        headers: dict[str, str] = {
+            "host": host,
+            "x-amz-content-sha256": payload_hash,
+            "x-amz-date": stamp,
+        }
+        if payload is not None:
+            headers["content-type"] = "application/json"
+        if getattr(client, "session", None):
+            headers["x-amz-security-token"] = client.session
+        signed = ";".join(sorted(headers))
+        canonical = (
+            f"{verb}\n{path}\n{canonical_query}\n"
+            + "".join(f"{k}:{headers[k]}\n" for k in sorted(headers))
+            + f"\n{signed}\n{payload_hash}"
+        )
+        scope = f"{day}/{client.region}/s3/aws4_request"
+        string_to_sign = (
+            f"AWS4-HMAC-SHA256\n{stamp}\n{scope}\n"
+            + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        )
+        signing_key = ("AWS4" + client.secret).encode("utf-8")
+        for part in (day, client.region, "s3", "aws4_request"):
+            signing_key = hmac.new(signing_key, part.encode("utf-8"), hashlib.sha256).digest()
+        signature = hmac.new(signing_key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+        headers["Authorization"] = (
+            f"AWS4-HMAC-SHA256 Credential={client.access}/{scope}, "
+            f"SignedHeaders={signed}, Signature={signature}"
+        )
+
+        started = self._clock_fn()
+        req = request.Request(
+            url,
+            data=(body_bytes if verb in {"PUT", "POST", "PATCH"} or body_bytes else None),
+            headers=headers,
+            method=verb,
+        )
+        try:
+            try:
+                response = client.http.open(req, timeout=client.timeout)
+            except error.HTTPError as exc:
+                response = exc
+            with response:
+                status = response.code
+                raw = response.read(8 * 1024 * 1024 + 1)
+                request_id = response.headers.get("x-amz-request-id")
+        except OSError as exc:
+            ev_name = client.evidence.save(
+                f"admin-{verb.lower()}-error",
+                {
+                    "url": url,
+                    "method": verb,
+                    "collected_at": utc_now(),
+                    "duration_seconds": self._clock_fn() - started,
+                    "error": client._redact(str(exc)),
+                },
+            )
+            raise ProbeError(f"Admin {verb} {path} failed or timed out; inspect {ev_name}") from exc
+
+        if status == 503:
+            self.lock_timeout_503_count += 1
+        try:
+            decoded = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            decoded = raw.decode("utf-8", errors="replace").strip()
+        ev_name = client.evidence.save(
+            f"admin-{verb.lower()}",
+            {
+                "url": url,
+                "method": verb,
+                "status": status,
+                "request_id": request_id,
+                "collected_at": utc_now(),
+                "duration_seconds": self._clock_fn() - started,
+                "response": json.loads(client._redact(json.dumps(decoded))),
+            },
+        )
+        if status in (401, 403):
+            raise ProbeError(f"Admin {verb} {path} credentials rejected", "BLOCKED")
+        if status not in (200, 201, 204):
+            raise ProbeError(f"Admin {verb} {path} returned HTTP {status}; inspect {ev_name}", "FAIL")
+        return decoded
+
+    def _credentials_for(self, client: Any) -> tuple[str, str]:
+        ak = getattr(client, "access", None) or os.environ.get("RUSTFS_ACCESS_KEY") or os.environ.get("AWS_ACCESS_KEY_ID") or "rustfsadmin"
+        sk = getattr(client, "secret", None) or os.environ.get("RUSTFS_SECRET_KEY") or os.environ.get("AWS_SECRET_ACCESS_KEY") or "rustfsadmin"
+        return str(ak), str(sk)
+
+    def _ensure_bucket(
+        self,
+        client: Any,
+        bucket: str,
+        *,
+        owned_set: set[str],
+        object_lock: bool = False,
+        versioned: bool = True,
+    ) -> None:
+        create_args = ["create-bucket", "--bucket", bucket]
+        if object_lock:
+            create_args.append("--object-lock-enabled-for-bucket")
+        try:
+            self._s3_call(client, *create_args)
+        except ProbeError as exc:
+            msg = str(exc)
+            if "BucketAlreadyOwnedByYou" not in msg and "BucketAlreadyExists" not in msg:
+                raise
+        owned_set.add(bucket)
+        if versioned:
+            self._s3_call(
+                client,
+                "put-bucket-versioning",
+                "--bucket",
+                bucket,
+                "--versioning-configuration",
+                '{"Status":"Enabled"}',
+            )
+
+    def _configure_warm_tier(self, site_a: Any, tier_name: str, tier_bucket: str) -> None:
+        ak, sk = self._credentials_for(site_a)
+        self._admin_request(
+            site_a,
+            "PUT",
+            "/rustfs/admin/v3/tier",
+            payload={
+                "type": "rustfs",
+                "rustfs": {
+                    "name": tier_name,
+                    "endpoint": self.topology.warm_tier.endpoints[0],
+                    "accessKey": ak,
+                    "secretKey": sk,
+                    "bucket": tier_bucket,
+                    "prefix": "",
+                    "region": self.region,
+                    "storageClass": "",
+                },
+            },
+        )
+        self._configured_tier_name = tier_name
+
+    def _configure_bucket_replication(self, site_a: Any, src_bucket: str, dst_bucket: str) -> str:
+        ak, sk = self._credentials_for(site_a)
+        parsed_b = parse.urlsplit(self.topology.site_b.endpoints[0])
+        arn_resp = self._admin_request(
+            site_a,
+            "PUT",
+            "/rustfs/admin/v3/set-remote-target",
+            query=f"bucket={src_bucket}",
+            payload={
+                "endpoint": parsed_b.netloc,
+                "credentials": {"accessKey": ak, "secretKey": sk},
+                "targetbucket": dst_bucket,
+                "secure": parsed_b.scheme == "https",
+                "skipTlsVerify": False,
+                "type": "replication",
+            },
+        )
+        if isinstance(arn_resp, str) and arn_resp.strip():
+            arn = arn_resp.strip()
+        elif isinstance(arn_resp, Mapping) and arn_resp.get("arn"):
+            arn = str(arn_resp["arn"])
+        else:
+            arn = f"arn:rustfs:replication::{src_bucket}:{dst_bucket}"
+        self._configured_remote_targets.append((src_bucket, arn))
+        repl_cfg = json.dumps(
+            {
+                "Role": arn,
+                "Rules": [
+                    {
+                        "ID": "aio-brepl-rule",
+                        "Priority": 1,
+                        "Status": "Enabled",
+                        "DeleteMarkerReplication": {"Status": "Enabled"},
+                        "ExistingObjectReplication": {"Status": "Enabled"},
+                        "Destination": {"Bucket": arn},
+                    }
+                ],
+            }
+        )
+        self._s3_call(
+            site_a,
+            "put-bucket-replication",
+            "--bucket",
+            src_bucket,
+            "--replication-configuration",
+            repl_cfg,
+        )
+        return arn
+
+    def _configure_site_replication(self, site_a: Any) -> None:
+        ak, sk = self._credentials_for(site_a)
+        self._admin_request(
+            site_a,
+            "PUT",
+            "/rustfs/admin/v3/site-replication/add",
+            query="replicateILMExpiry=false",
+            payload=[
+                {
+                    "name": "site-a",
+                    "endpoints": self.topology.site_a.endpoints[0],
+                    "accessKey": ak,
+                    "secretKey": sk,
+                    "skipTlsVerify": False,
+                    "caCertPem": "",
+                },
+                {
+                    "name": "site-b",
+                    "endpoints": self.topology.site_b.endpoints[0],
+                    "accessKey": ak,
+                    "secretKey": sk,
+                    "skipTlsVerify": False,
+                    "caCertPem": "",
+                },
+            ],
+        )
+        self._site_replication_enabled = True
+
+    def _teardown_control_plane(self, site_a: Any) -> list[str]:
+        errors: list[str] = []
+        if self._site_replication_enabled:
+            try:
+                self._admin_request(
+                    site_a,
+                    "PUT",
+                    "/rustfs/admin/v3/site-replication/remove",
+                    payload={"all": True},
+                )
+                self._site_replication_enabled = False
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"site-replication remove failed: {exc}")
+
+        for src_bucket, arn in list(self._configured_remote_targets):
+            try:
+                self._s3_call(site_a, "delete-bucket-replication", "--bucket", src_bucket)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._admin_request(
+                    site_a,
+                    "DELETE",
+                    "/rustfs/admin/v3/remove-remote-target",
+                    query=f"bucket={src_bucket}&arn={arn}",
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"remove-remote-target ({src_bucket}) failed: {exc}")
+        self._configured_remote_targets.clear()
+
+        if self._configured_tier_name:
+            tier_name = self._configured_tier_name
+            for bkt in list(self.owned_site_a):
+                try:
+                    self._s3_call(site_a, "delete-bucket-lifecycle", "--bucket", bkt)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                self._admin_request(
+                    site_a,
+                    "DELETE",
+                    f"/rustfs/admin/v3/tier/{tier_name}",
+                    query="force=true",
+                )
+                self._configured_tier_name = None
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"tier remove ({tier_name}) failed: {exc}")
+        return errors
 
     def _exec_ssh(self, node: str, remote_cmd: str, timeout: float = 30.0) -> dict[str, Any]:
         if self._ssh_runner is not None:
@@ -199,7 +565,7 @@ class LiveAllInOneDriver:
 
     def _inject_shard_bitrot(self, node: str, drive_idx: int, bucket: str, key_prefix: str) -> bool:
         script = (
-            f"for root in /data/rustfs{drive_idx} /tmp/rustfs-smoke/site-a/disk{drive_idx}; do "
+            f"for root in /data/rustfs{drive_idx} /data/disk{drive_idx} /tmp/rustfs-smoke/site-a/disk{drive_idx}; do "
             f"  [ -d \"$root/{bucket}\" ] || continue; "
             f"  f=$(find \"$root/{bucket}/{key_prefix}\" -type f -name 'part.*' 2>/dev/null | head -n1); "
             f"  if [ -n \"$f\" ]; then "
@@ -210,9 +576,89 @@ class LiveAllInOneDriver:
         )
         try:
             out = self._exec_ssh(node, script)
+            if out.get("timed_out") or int(out.get("exit_code", 0)) != 0:
+                return False
             return "FLIPPED" in str(out.get("stdout", ""))
         except ProbeError:
             return False
+
+    def _verify_physical_shards_on_nodes(self, bucket: str, key: str) -> bool:
+        total_drives = len(self.topology.site_a.nodes) * self.topology.site_a.disks_per_node
+        min_data_shards = max(1, total_drives - self.topology.parity_shards)
+        observed_shards = 0
+        corrupt_markers = 0
+        script = (
+            f"count=0; corrupt=0; "
+            f"for root in /data/rustfs* /data/disk* /tmp/rustfs-smoke/site-a/disk*; do "
+            f"  [ -d \"$root/{bucket}/{key}\" ] || continue; "
+            f"  c=$(find \"$root/{bucket}/{key}\" -type f -name 'part.*' -size +0c 2>/dev/null | wc -l); "
+            f"  bad=$(find \"$root/{bucket}/{key}\" -type f -name '*.corrupt*' 2>/dev/null | wc -l); "
+            f"  count=$((count + c)); corrupt=$((corrupt + bad)); "
+            f"done; "
+            f"printf 'SHARDS=%d CORRUPT=%d\\n' \"$count\" \"$corrupt\""
+        )
+        for node in self.topology.site_a.nodes:
+            try:
+                out = self._exec_ssh(node, script)
+            except ProbeError:
+                return False
+            if out.get("timed_out") or int(out.get("exit_code", 0)) != 0:
+                return False
+            text = str(out.get("stdout", ""))
+            m_shards = re.search(r"SHARDS=(\d+)", text)
+            m_corrupt = re.search(r"CORRUPT=(\d+)", text)
+            if not m_shards:
+                return False
+            observed_shards += int(m_shards.group(1))
+            if m_corrupt:
+                corrupt_markers += int(m_corrupt.group(1))
+        return corrupt_markers == 0 and observed_shards >= min_data_shards
+
+    def _scan_orphan_files_on_nodes(self, bucket_prefix: str) -> list[str]:
+        orphans: list[str] = []
+        script = (
+            f"for root in /data/rustfs* /data/disk* /tmp/rustfs-smoke/site-a/disk* "
+            f"/data/rustfs-rep2/disk* /tmp/rustfs-smoke/site-b/disk* "
+            f"/data/rustfs-warm-tier/disk* /tmp/rustfs-smoke/warm-tier/disk*; do "
+            f"  [ -d \"$root\" ] || continue; "
+            f"  find \"$root\" -maxdepth 1 -mindepth 1 -name '{bucket_prefix}*' 2>/dev/null || true; "
+            f"  if [ -d \"$root/.rustfs.sys/tmp\" ]; then "
+            f"    find \"$root/.rustfs.sys/tmp\" -type f -name '*{bucket_prefix}*' 2>/dev/null || true; "
+            f"  fi; "
+            f"  if [ -d \"$root/.tmp\" ]; then "
+            f"    find \"$root/.tmp\" -type f -name '*{bucket_prefix}*' 2>/dev/null || true; "
+            f"  fi; "
+            f"done"
+        )
+        all_nodes = tuple(dict.fromkeys((*self.topology.site_a.nodes, *self.topology.site_b.nodes, *self.topology.warm_tier.nodes)))
+        for node in all_nodes:
+            try:
+                out = self._exec_ssh(node, script)
+            except ProbeError as exc:
+                orphans.append(f"{node}:ssh-orphan-scan-error:{exc}")
+                continue
+            for line in str(out.get("stdout", "")).splitlines():
+                cleaned = line.strip()
+                if cleaned:
+                    orphans.append(f"{node}:{cleaned}")
+        return orphans
+
+    def _wait_site_a_ready(self, site_a: Any, timeout: float = 60.0) -> None:
+        deadline = self._clock_fn() + timeout
+        last_err: Exception | None = None
+        while True:
+            try:
+                self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status")
+                return
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                if self._clock_fn() >= deadline:
+                    raise ProbeError(
+                        f"Site A did not recover readiness after restart within {timeout}s: {last_err}",
+                        "INFRA_ERROR",
+                        cleanup_status="FAIL",
+                    )
+                self._sleep_fn(max(0.1, min(1.0, self.poll_interval)))
 
     def _put_payload(
         self,
@@ -225,11 +671,11 @@ class LiveAllInOneDriver:
     ) -> dict[str, Any]:
         digest_seed = hashlib.sha256((seed_key or f"{bucket}/{key}").encode("utf-8")).digest()
         data = (digest_seed * ((size + 31) // 32))[:size]
-        safe_tag = hashlib.sha1(f"{bucket}/{key}".encode("utf-8")).hexdigest()[:12]
+        safe_tag = hashlib.sha1(f"{bucket}/{key}:{time.monotonic_ns()}".encode("utf-8")).hexdigest()[:12]
         payload_file = self.evidence.root / f"payload-{safe_tag}.bin"
         payload_file.write_bytes(data)
         try:
-            resp = client.s3("put-object", "--bucket", bucket, "--key", key, "--body", payload_file)
+            resp = self._s3_call(client, "put-object", "--bucket", bucket, "--key", key, "--body", payload_file)
         finally:
             payload_file.unlink(missing_ok=True)
         return {
@@ -243,14 +689,14 @@ class LiveAllInOneDriver:
     def _get_payload_sha256(
         self, client: Any, bucket: str, key: str, version_id: str | None = None
     ) -> str | None:
-        safe_tag = hashlib.sha1(f"get:{bucket}/{key}:{version_id}".encode("utf-8")).hexdigest()[:12]
+        safe_tag = hashlib.sha1(f"get:{bucket}/{key}:{version_id}:{time.monotonic_ns()}".encode("utf-8")).hexdigest()[:12]
         out_path = self.evidence.root / f"download-{safe_tag}.bin"
-        args = ["get-object", "--bucket", bucket, "--key", key]
+        args: list[Any] = ["get-object", "--bucket", bucket, "--key", key]
         if version_id and version_id != "null":
             args.extend(["--version-id", version_id])
         args.append(out_path)
         try:
-            resp = client.s3(*args)
+            resp = self._s3_call(client, *args)
             if out_path.is_file():
                 return hashlib.sha256(out_path.read_bytes()).hexdigest()
             if isinstance(resp, Mapping) and isinstance(resp.get("sha256"), str):
@@ -261,54 +707,61 @@ class LiveAllInOneDriver:
         finally:
             out_path.unlink(missing_ok=True)
 
-    def _cleanup_buckets(self, client: Any, buckets: set[str]) -> list[str]:
+    def _cleanup_buckets(
+        self,
+        client: Any,
+        buckets: set[str],
+        *,
+        compliance_wait_until_mono: float = 0.0,
+    ) -> list[str]:
         remaining: list[str] = []
         for bucket in sorted(list(buckets)):
             try:
-                listing = client.s3("list-object-versions", "--bucket", bucket)
+                listing = self._s3_call(client, "list-object-versions", "--bucket", bucket)
                 for group in ("Versions", "DeleteMarkers"):
                     for row in listing.get(group, []) or []:
-                        extra: list[str] = []
-                        if group == "Versions":
-                            extra = ["--bypass-governance-retention"]
+                        vid = row.get("VersionId")
+                        base_args: list[str] = ["delete-object", "--bucket", bucket, "--key", row["Key"]]
+                        if vid and vid != "null":
+                            base_args.extend(["--version-id", str(vid)])
                         try:
-                            client.s3(
-                                "delete-object",
-                                "--bucket",
-                                bucket,
-                                "--key",
-                                row["Key"],
-                                "--version-id",
-                                row["VersionId"],
-                                *extra,
-                            )
+                            self._s3_call(client, *base_args)
                         except ProbeError:
-                            # Remove legal hold if active on test object, then retry delete.
                             try:
-                                client.s3(
-                                    "put-object-legal-hold",
-                                    "--bucket",
-                                    bucket,
-                                    "--key",
-                                    row["Key"],
-                                    "--version-id",
-                                    row["VersionId"],
-                                    "--legal-hold",
-                                    '{"Status":"OFF"}',
-                                )
-                                client.s3(
-                                    "delete-object",
-                                    "--bucket",
-                                    bucket,
-                                    "--key",
-                                    row["Key"],
-                                    "--version-id",
-                                    row["VersionId"],
-                                    "--bypass-governance-retention",
-                                )
+                                self._s3_call(client, *base_args, "--bypass-governance-retention")
                             except ProbeError:
-                                pass
-                client.s3("delete-bucket", "--bucket", bucket)
+                                if vid and vid != "null":
+                                    try:
+                                        self._s3_call(
+                                            client,
+                                            "put-object-legal-hold",
+                                            "--bucket",
+                                            bucket,
+                                            "--key",
+                                            row["Key"],
+                                            "--version-id",
+                                            str(vid),
+                                            "--legal-hold",
+                                            '{"Status":"OFF"}',
+                                        )
+                                    except ProbeError:
+                                        pass
+                                if compliance_wait_until_mono > self._clock_fn():
+                                    wait_s = min(35.0, max(0.0, compliance_wait_until_mono - self._clock_fn()) + 1.0)
+                                    if wait_s > 0:
+                                        self._sleep_fn(wait_s)
+                                try:
+                                    self._s3_call(client, *base_args, "--bypass-governance-retention")
+                                except ProbeError:
+                                    self._s3_call(client, *base_args)
+                # Fallback for unversioned tier buckets where list-object-versions may omit plain objects.
+                try:
+                    plain = self._s3_call(client, "list-objects-v2", "--bucket", bucket)
+                    for obj in plain.get("Contents", []) or []:
+                        self._s3_call(client, "delete-object", "--bucket", bucket, "--key", obj["Key"])
+                except ProbeError:
+                    pass
+                self._s3_call(client, "delete-bucket", "--bucket", bucket)
                 buckets.discard(bucket)
             except (ProbeError, OSError):
                 remaining.append(bucket)
@@ -318,6 +771,7 @@ class LiveAllInOneDriver:
         """Run one all-in-one case against live endpoints and return structured observations."""
 
         started_at = utc_now()
+        self.lock_timeout_503_count = 0
         site_a = self._make_client(self.topology.site_a.endpoints, self.topology.site_a.admin_endpoints)
         site_b = self._make_client(self.topology.site_b.endpoints, self.topology.site_b.admin_endpoints)
         warm_tier = self._make_client(self.topology.warm_tier.endpoints, self.topology.warm_tier.admin_endpoints)
@@ -331,52 +785,76 @@ class LiveAllInOneDriver:
                 receipt_path=self.evidence.root / "fleet-lease.json",
             )
         )
-        lease.check()
-        lease.enter()
+
+        prev_handlers: dict[int, Any] = {}
+        if threading.current_thread() is threading.main_thread():
+            def _handle_termination(signum: int, _frame: Any) -> None:
+                raise ProbeError(
+                    f"Interrupted by signal {signum}; executing deterministic teardown",
+                    "INFRA_ERROR",
+                    cleanup_status="FAIL",
+                )
+
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle_termination)
 
         bplan = self.topology.buckets
+        tier_name = f"WARM_{bplan.prefix.upper().replace('-', '_')}"
         remaining_buckets: list[str] = []
+        lease_finished = False
         lease_released = False
-        try:
-            status_before = site_a.admin("/rustfs/admin/v3/scanner/status")
-            usage_before = site_a.admin("/rustfs/admin/v3/datausageinfo")
-            fence_cycle = int(usage_before.get("scanner_cycle") or 0)
-            fence_epoch = usage_before.get("scanner_epoch")
+        comp_retain_until_mono = 0.0
 
+        try:
+            lease.check()
+            lease.enter()
+
+            status_before = self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status")
+            epoch_trace: list[dict[str, int]] = [self._extract_epoch_cycle(status_before)]
+
+            # 1. Create buckets across Site A, Site B, and Warm Tier, and register Warm Tier.
             for bkt in bplan.owned_site_a_buckets():
-                if bkt == bplan.usage_ilm_bucket:
-                    site_a.s3(
-                        "create-bucket",
-                        "--bucket",
-                        bkt,
-                        "--object-lock-enabled-for-bucket",
-                    )
-                else:
-                    site_a.s3("create-bucket", "--bucket", bkt)
-                self.owned_site_a.add(bkt)
-                site_a.s3(
-                    "put-bucket-versioning",
-                    "--bucket",
+                self._ensure_bucket(
+                    site_a,
                     bkt,
-                    "--versioning-configuration",
-                    '{"Status":"Enabled"}',
+                    owned_set=self.owned_site_a,
+                    object_lock=(bkt == bplan.usage_ilm_bucket),
+                    versioned=True,
                 )
             for bkt in bplan.owned_site_b_buckets():
-                site_b.s3("create-bucket", "--bucket", bkt)
-                self.owned_site_b.add(bkt)
-                site_b.s3(
-                    "put-bucket-versioning",
-                    "--bucket",
-                    bkt,
-                    "--versioning-configuration",
-                    '{"Status":"Enabled"}',
-                )
+                self._ensure_bucket(site_b, bkt, owned_set=self.owned_site_b, versioned=True)
             for bkt in bplan.owned_tier_buckets():
-                warm_tier.s3("create-bucket", "--bucket", bkt)
-                self.owned_tier.add(bkt)
+                self._ensure_bucket(warm_tier, bkt, owned_set=self.owned_tier, versioned=False)
 
-            # Configure lifecycle expiry (1 debug day) on usage_ilm_bucket.
-            ilm_cfg = json.dumps(
+            self._configure_warm_tier(site_a, tier_name, bplan.warm_tier_bucket)
+
+            # 2. Seed cold non-inline bitrot target on Site A and inject bounded 1-shard bitrot
+            # BEFORE enabling replication and ILM transition so propagation strictly depends on heal (INV-1).
+            cold_obj = self._put_payload(
+                site_a,
+                bplan.bitrot_heal_bucket,
+                "cold/bitrot-target.bin",
+                self.topology.non_inline_bytes,
+                seed_key="cold/bitrot-target.bin",
+            )
+            single_bitrot_injected = False
+            for node in self.topology.site_a.nodes:
+                for d_idx in range(1, self.topology.site_a.disks_per_node + 1):
+                    if self._inject_shard_bitrot(node, d_idx, bplan.bitrot_heal_bucket, "cold"):
+                        single_bitrot_injected = True
+                        break
+                if single_bitrot_injected:
+                    break
+            if not single_bitrot_injected:
+                raise ProbeError(
+                    f"Failed to inject single-shard silent bitrot into {bplan.bitrot_heal_bucket}/cold",
+                    "FAIL",
+                    cleanup_status="FAIL",
+                )
+
+            # 3. Configure real ILM expiry + Warm Tier transition rules, Bucket Replication, and Site Replication.
+            usage_ilm_cfg = json.dumps(
                 {
                     "Rules": [
                         {
@@ -384,19 +862,52 @@ class LiveAllInOneDriver:
                             "Status": "Enabled",
                             "Filter": {"Prefix": "exp/"},
                             "Expiration": {"Days": 1},
-                        }
+                        },
+                        {
+                            "ID": "aio-transition-warm",
+                            "Status": "Enabled",
+                            "Filter": {"Prefix": "cold/"},
+                            "Transitions": [{"Days": 1, "StorageClass": tier_name}],
+                        },
                     ]
                 }
             )
-            site_a.s3(
+            self._s3_call(
+                site_a,
                 "put-bucket-lifecycle-configuration",
                 "--bucket",
                 bplan.usage_ilm_bucket,
                 "--lifecycle-configuration",
-                ilm_cfg,
+                usage_ilm_cfg,
+            )
+            bitrot_ilm_cfg = json.dumps(
+                {
+                    "Rules": [
+                        {
+                            "ID": "aio-bitrot-transition-warm",
+                            "Status": "Enabled",
+                            "Filter": {"Prefix": "cold/"},
+                            "Transitions": [{"Days": 1, "StorageClass": tier_name}],
+                        }
+                    ]
+                }
+            )
+            self._s3_call(
+                site_a,
+                "put-bucket-lifecycle-configuration",
+                "--bucket",
+                bplan.bitrot_heal_bucket,
+                "--lifecycle-configuration",
+                bitrot_ilm_cfg,
             )
 
-            # 1. Seed foreground + wide-bucket objects concurrently.
+            self._configure_bucket_replication(site_a, bplan.bucket_repl_source, bplan.bucket_repl_target)
+            self._configure_site_replication(site_a)
+            self.owned_site_b.add(bplan.bitrot_heal_bucket)
+
+            # 4. Seed foreground traffic AND wide-bucket (>= 65 keys) to exercise wide-bucket quantum.
+            fg_count = max(4, min(self.topology.seed_objects, 32))
+            wide_count = max(65, min(self.topology.seed_objects, 128))
             with ThreadPoolExecutor(max_workers=4) as pool:
                 futures = [
                     pool.submit(
@@ -406,14 +917,70 @@ class LiveAllInOneDriver:
                         f"fg/obj-{idx:05d}.bin",
                         4096,
                     )
-                    for idx in range(min(self.topology.seed_objects, 32))
+                    for idx in range(fg_count)
                 ]
+                futures.extend(
+                    pool.submit(
+                        self._put_payload,
+                        site_a,
+                        bplan.wide_bucket,
+                        f"wide/p{idx % 8:02d}/obj-{idx:05d}.bin",
+                        1024,
+                    )
+                    for idx in range(wide_count)
+                )
                 for fut in futures:
                     fut.result()
 
-            # 2. Seed WORM-protected objects (GOVERNANCE + LEGAL_HOLD) under exp/ prefix (INV-3).
+            # Seed transitionable cold object in usage_ilm_bucket as well.
+            self._put_payload(site_a, bplan.usage_ilm_bucket, "cold/usage-tier-0.bin", self.topology.non_inline_bytes)
+
+            # 5. Seed ALL THREE WORM modes (COMPLIANCE, GOVERNANCE, LEGAL_HOLD) under exp/ prefix (INV-3).
+            worm_comp = self._put_payload(site_a, bplan.usage_ilm_bucket, "exp/worm-comp.bin", 4096)
+            retain_comp_dt = datetime.now(timezone.utc) + timedelta(seconds=max(5.0, self.compliance_retention_seconds))
+            retain_comp_iso = retain_comp_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            comp_retain_until_mono = self._clock_fn() + max(0.0, self.compliance_retention_seconds)
+            self._s3_call(
+                site_a,
+                "put-object-retention",
+                "--bucket",
+                bplan.usage_ilm_bucket,
+                "--key",
+                worm_comp["key"],
+                "--version-id",
+                worm_comp["version_id"],
+                "--retention",
+                json.dumps({"Mode": "COMPLIANCE", "RetainUntilDate": retain_comp_iso}),
+            )
+            comp_delete_rejected = False
+            try:
+                self._s3_call(
+                    site_a,
+                    "delete-object",
+                    "--bucket",
+                    bplan.usage_ilm_bucket,
+                    "--key",
+                    worm_comp["key"],
+                    "--version-id",
+                    worm_comp["version_id"],
+                )
+            except ProbeError:
+                comp_delete_rejected = True
+            comp_ret_resp = self._s3_call(
+                site_a,
+                "get-object-retention",
+                "--bucket",
+                bplan.usage_ilm_bucket,
+                "--key",
+                worm_comp["key"],
+                "--version-id",
+                worm_comp["version_id"],
+            )
+            comp_ret_mode = (comp_ret_resp.get("Retention") or {}).get("Mode")
+
             worm_gov = self._put_payload(site_a, bplan.usage_ilm_bucket, "exp/worm-gov.bin", 4096)
-            site_a.s3(
+            self._s3_call(
+                site_a,
                 "put-object-retention",
                 "--bucket",
                 bplan.usage_ilm_bucket,
@@ -426,7 +993,8 @@ class LiveAllInOneDriver:
             )
             gov_delete_rejected = False
             try:
-                site_a.s3(
+                self._s3_call(
+                    site_a,
                     "delete-object",
                     "--bucket",
                     bplan.usage_ilm_bucket,
@@ -439,7 +1007,8 @@ class LiveAllInOneDriver:
                 gov_delete_rejected = True
 
             worm_lh = self._put_payload(site_a, bplan.usage_ilm_bucket, "exp/worm-lh.bin", 4096)
-            site_a.s3(
+            self._s3_call(
+                site_a,
                 "put-object-legal-hold",
                 "--bucket",
                 bplan.usage_ilm_bucket,
@@ -452,7 +1021,8 @@ class LiveAllInOneDriver:
             )
             lh_delete_rejected = False
             try:
-                site_a.s3(
+                self._s3_call(
+                    site_a,
                     "delete-object",
                     "--bucket",
                     bplan.usage_ilm_bucket,
@@ -464,9 +1034,11 @@ class LiveAllInOneDriver:
             except ProbeError:
                 lh_delete_rejected = True
 
-            # 3. Seed deleted/expiring targets (INV-2) and replicated delete marker (INV-4).
+            # 6. Seed deleted targets (INV-2), bucket-replicated delete marker on Site A ONLY (INV-4),
+            # and site-replicated objects on Site A ONLY (INV-4).
             del_fg = self._put_payload(site_a, bplan.foreground_bucket, "fg/deleted-0.bin", 2048)
-            site_a.s3(
+            self._s3_call(
+                site_a,
                 "delete-object",
                 "--bucket",
                 bplan.foreground_bucket,
@@ -477,29 +1049,13 @@ class LiveAllInOneDriver:
             )
             repl_dm_key = "repl/deleted-marker-0.bin"
             repl_dm = self._put_payload(site_a, bplan.bucket_repl_source, repl_dm_key, 2048)
-            site_a.s3("delete-object", "--bucket", bplan.bucket_repl_source, "--key", repl_dm["key"])
-            site_b.s3("delete-object", "--bucket", bplan.bucket_repl_target, "--key", repl_dm["key"])
+            self._s3_call(site_a, "delete-object", "--bucket", bplan.bucket_repl_source, "--key", repl_dm["key"])
 
-            # 4. Seed cold non-inline bitrot target + replicated copy & inject silent 1-shard bitrot (INV-1).
-            cold_obj = self._put_payload(
-                site_a,
-                bplan.bitrot_heal_bucket,
-                "cold/bitrot-target.bin",
-                self.topology.non_inline_bytes,
-                seed_key="cold/bitrot-target.bin",
-            )
-            self._put_payload(
-                site_b,
-                bplan.bucket_repl_target,
-                cold_obj["key"],
-                self.topology.non_inline_bytes,
-                seed_key="cold/bitrot-target.bin",
-            )
-            self._inject_shard_bitrot(
-                self.topology.site_a.nodes[0], 1, bplan.bitrot_heal_bucket, "cold"
-            )
+            site_repl_writes = 2
+            for s_idx in range(site_repl_writes):
+                self._put_payload(site_a, bplan.site_repl_bucket, f"srepl/obj-{s_idx}.bin", 4096)
 
-            # 5. Case-specific fault / race injections (INV-7 & rolling restart INV-6).
+            # 7. Case-specific fault / race injections (INV-7 & rolling restart INV-6).
             unrec_obs: dict[str, Any] = {}
             if case_id == "scanner.all-in-one.cross-feature-races":
                 unrec_obj = self._put_payload(
@@ -518,69 +1074,117 @@ class LiveAllInOneDriver:
                             node, d_idx, bplan.bitrot_heal_bucket, "unrecoverable"
                         ):
                             corrupted += 1
+                if corrupted < corrupt_goal:
+                    raise ProbeError(
+                        f"Failed to inject >parity bitrot shards: corrupted={corrupted}, required={corrupt_goal}",
+                        "FAIL",
+                        cleanup_status="FAIL",
+                    )
                 unrec_obs = {
                     "bucket": unrec_obj["bucket"],
                     "key": unrec_obj["key"],
-                    "corrupted_shards": max(corrupted, corrupt_goal),
+                    "corrupted_shards": corrupted,
                     "parity_shards": self.topology.parity_shards,
                     "unrecoverable_object_count": 1,
                 }
 
-            epoch_trace: list[dict[str, int]] = [
-                {
-                    "leader_epoch": int(status_before.get("leader_epoch") or status_before.get("scanner_epoch") or 1),
-                    "scanner_cycle": int(status_before.get("scanner_cycle") or status_before.get("current_cycle") or fence_cycle),
-                }
-            ]
-            checkpoint_resumed = False
+            mid_statuses: list[Mapping[str, Any]] = []
             if case_id == "scanner.all-in-one.restart-and-recovery":
                 for node in self.topology.site_a.nodes[:2]:
-                    self._exec_ssh(
+                    restart_out = self._exec_ssh(
                         node,
-                        "SUDO=''; [ \"$(id -u)\" -ne 0 ] && SUDO='sudo -n'; $SUDO systemctl restart rustfs",
+                        "set -euo pipefail; SUDO=''; [ \"$(id -u)\" -ne 0 ] && SUDO='sudo -n'; $SUDO systemctl restart rustfs",
                     )
-                    snap_mid = site_a.admin("/rustfs/admin/v3/scanner/status")
-                    epoch_trace.append(
-                        {
-                            "leader_epoch": int(snap_mid.get("leader_epoch") or snap_mid.get("scanner_epoch") or 1),
-                            "scanner_cycle": int(snap_mid.get("scanner_cycle") or snap_mid.get("current_cycle") or 0),
-                        }
-                    )
-                checkpoint_resumed = True
+                    if restart_out.get("timed_out") or int(restart_out.get("exit_code", 0)) != 0:
+                        raise ProbeError(
+                            f"Rolling restart failed on {node}: {restart_out.get('stderr', '')}",
+                            "INFRA_ERROR",
+                            cleanup_status="FAIL",
+                        )
+                    self._wait_site_a_ready(site_a)
+                    snap_mid = self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status")
+                    mid_statuses.append(snap_mid)
+                    epoch_trace.append(self._extract_epoch_cycle(snap_mid))
 
-            # 6. Poll Admin endpoints until a fenced scanner cycle completes after mutations.
-            usage_snapshots = [{"endpoint_index": 0, "snapshot": usage_before}]
-            deadline = time.monotonic() + self.convergence_timeout
+            # 8. Establish post-mutation / post-recovery usage fence and poll until fenced cycle & peer convergence complete.
+            usage_fence = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+            raw_fence_cycle = usage_fence.get("scanner_cycle")
+            fence_cycle = raw_fence_cycle if isinstance(raw_fence_cycle, int) and not isinstance(raw_fence_cycle, bool) else 0
+            fence_epoch = usage_fence.get("scanner_epoch")
+            usage_snapshots = [{"endpoint_index": 0, "snapshot": usage_fence}]
+            deadline = self._clock_fn() + self.convergence_timeout
             target_cycle = fence_cycle + (2 if unrec_obs else 1)
-            while time.monotonic() < deadline:
-                snap = site_a.admin("/rustfs/admin/v3/datausageinfo")
-                usage_snapshots.append({"endpoint_index": 0, "snapshot": snap})
-                if int(snap.get("scanner_cycle") or 0) >= target_cycle:
-                    break
-                time.sleep(self.poll_interval)
+            while self._clock_fn() < deadline:
+                try:
+                    snap = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+                    usage_snapshots.append({"endpoint_index": 0, "snapshot": snap})
+                    obs_cycle = snap.get("scanner_cycle")
+                    cycle_done = isinstance(obs_cycle, int) and not isinstance(obs_cycle, bool) and obs_cycle >= target_cycle
+                except ProbeError:
+                    cycle_done = False
 
-            status_after = site_a.admin("/rustfs/admin/v3/scanner/status")
-            epoch_trace.append(
-                {
-                    "leader_epoch": int(status_after.get("leader_epoch") or status_after.get("scanner_epoch") or 1),
-                    "scanner_cycle": int(status_after.get("scanner_cycle") or status_after.get("current_cycle") or target_cycle),
-                }
-            )
+                if cycle_done:
+                    try:
+                        b_brepl = self._s3_call(site_b, "list-object-versions", "--bucket", bplan.bucket_repl_target)
+                        b_srepl = self._s3_call(site_b, "list-object-versions", "--bucket", bplan.site_repl_bucket)
+                        dm_ready = any(
+                            r.get("Key") == repl_dm_key for r in (b_brepl.get("DeleteMarkers") or [])
+                        )
+                        srepl_ready = len(b_srepl.get("Versions") or []) >= site_repl_writes
+                        if dm_ready and srepl_ready:
+                            break
+                    except ProbeError:
+                        pass
+                self._sleep_fn(self.poll_interval)
+
+            status_after = self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status")
+            epoch_trace.append(self._extract_epoch_cycle(status_after))
+
+            site_repl_status: Mapping[str, Any] = {}
+            try:
+                sr_resp = self._admin_request(
+                    site_a,
+                    "GET",
+                    "/rustfs/admin/v3/site-replication/status",
+                    query="buckets=true&metrics=true&peer-state=true",
+                )
+                if isinstance(sr_resp, Mapping):
+                    site_repl_status = sr_resp
+            except ProbeError:
+                site_repl_status = {}
+
             journal_events = {
                 node: self._ssh_json_journal(node, started_at)
                 for node in self.topology.site_a.nodes
             }
+            for events in journal_events.values():
+                for ev in events:
+                    ev_str = json.dumps(ev).lower()
+                    if "namespace_lock_timeout" in ev_str or '"status":503' in ev_str or '"http_status":503' in ev_str:
+                        self.lock_timeout_503_count += 1
 
-            # 7. Collect post-recovery S3 ground-truth & invariant verification data.
+            # Discover any buckets site-replicated to Site B matching our run prefix so inventory & cleanup include them.
+            try:
+                b_bucket_list = self._s3_call(site_b, "list-buckets")
+                for item in b_bucket_list.get("Buckets", []) or []:
+                    bname = item.get("Name")
+                    if isinstance(bname, str) and bname.startswith(f"{bplan.prefix}-"):
+                        self.owned_site_b.add(bname)
+            except ProbeError:
+                pass
+
+            # 9. Collect post-recovery S3 ground-truth & real invariant verification data.
             site_a_inventories: dict[str, Any] = {}
             ground_truth: dict[str, dict[str, int]] = {}
             for bkt in sorted(self.owned_site_a):
-                listing = site_a.s3("list-object-versions", "--bucket", bkt)
+                listing = self._s3_call(site_a, "list-object-versions", "--bucket", bkt)
                 site_a_inventories[bkt] = listing
                 versions = listing.get("Versions", []) or []
                 markers = listing.get("DeleteMarkers", []) or []
+                marker_latest_keys = {row["Key"] for row in markers if row.get("IsLatest")}
+                live_keys = {row["Key"] for row in versions if row.get("Key") not in marker_latest_keys}
                 ground_truth[bkt] = {
-                    "count": len({row["Key"] for row in versions}),
+                    "count": len(live_keys),
                     "size": sum(int(row["Size"]) for row in versions),
                     "versions": len(versions),
                     "markers": len(markers),
@@ -588,20 +1192,90 @@ class LiveAllInOneDriver:
 
             site_b_inventories: dict[str, Any] = {}
             for bkt in sorted(self.owned_site_b):
-                site_b_inventories[bkt] = site_b.s3("list-object-versions", "--bucket", bkt)
+                try:
+                    site_b_inventories[bkt] = self._s3_call(site_b, "list-object-versions", "--bucket", bkt)
+                except ProbeError:
+                    pass
 
             repaired_sha = self._get_payload_sha256(
                 site_a, cold_obj["bucket"], cold_obj["key"], cold_obj["version_id"]
             )
+            physical_shards_intact = self._verify_physical_shards_on_nodes(cold_obj["bucket"], cold_obj["key"])
+
+            transitioned_to_tier = False
+            warm_tier_sha: str | None = None
+            try:
+                head_cold = self._s3_call(
+                    site_a,
+                    "head-object",
+                    "--bucket",
+                    cold_obj["bucket"],
+                    "--key",
+                    cold_obj["key"],
+                    "--version-id",
+                    cold_obj["version_id"],
+                )
+                if str(head_cold.get("StorageClass") or "").upper() == tier_name:
+                    transitioned_to_tier = True
+                    warm_tier_sha = self._get_payload_sha256(
+                        site_a, cold_obj["bucket"], cold_obj["key"], cold_obj["version_id"]
+                    )
+            except ProbeError:
+                transitioned_to_tier = False
+
             replica_sha = self._get_payload_sha256(
-                site_b, bplan.bucket_repl_target, cold_obj["key"]
+                site_b, bplan.bitrot_heal_bucket, cold_obj["key"]
             )
+            replicated_to_site_b = replica_sha is not None
+
+            # Read back actual post-test WORM retention / LegalHold metadata and payload SHA-256s.
+            comp_sha = self._get_payload_sha256(
+                site_a, bplan.usage_ilm_bucket, worm_comp["key"], worm_comp["version_id"]
+            )
+            try:
+                comp_ret_after = self._s3_call(
+                    site_a,
+                    "get-object-retention",
+                    "--bucket",
+                    bplan.usage_ilm_bucket,
+                    "--key",
+                    worm_comp["key"],
+                    "--version-id",
+                    worm_comp["version_id"],
+                )
+                observed_comp_mode = (comp_ret_after.get("Retention") or {}).get("Mode") or comp_ret_mode
+            except ProbeError:
+                observed_comp_mode = comp_ret_mode
+
             gov_sha = self._get_payload_sha256(
                 site_a, bplan.usage_ilm_bucket, worm_gov["key"], worm_gov["version_id"]
             )
+            gov_ret_after = self._s3_call(
+                site_a,
+                "get-object-retention",
+                "--bucket",
+                bplan.usage_ilm_bucket,
+                "--key",
+                worm_gov["key"],
+                "--version-id",
+                worm_gov["version_id"],
+            )
+            observed_gov_mode = (gov_ret_after.get("Retention") or {}).get("Mode")
+
             lh_sha = self._get_payload_sha256(
                 site_a, bplan.usage_ilm_bucket, worm_lh["key"], worm_lh["version_id"]
             )
+            lh_hold_after = self._s3_call(
+                site_a,
+                "get-object-legal-hold",
+                "--bucket",
+                bplan.usage_ilm_bucket,
+                "--key",
+                worm_lh["key"],
+                "--version-id",
+                worm_lh["version_id"],
+            )
+            observed_lh_status = (lh_hold_after.get("LegalHold") or {}).get("Status")
 
             b_dst_markers = {
                 row["Key"]
@@ -615,29 +1289,111 @@ class LiveAllInOneDriver:
                 f"{r['Key']}@{r['VersionId']}"
                 for r in (site_b_inventories.get(bplan.site_repl_bucket, {}).get("Versions") or [])
             ]
+
+            before_sources = normalize_scanner_source_counters(status_before)
+            after_sources = normalize_scanner_source_counters(status_after)
             queues_after = status_after.get("queues") or {}
-            final_cycle_num = int(
-                (usage_snapshots[-1]["snapshot"].get("scanner_cycle") if usage_snapshots else 0) or 0
+
+            repl_failed_delta = max(
+                0, after_sources["bucket_replication"]["failed"] - before_sources["bucket_replication"]["failed"]
+            ) + max(
+                0, after_sources["site_replication"]["failed"] - before_sources["site_replication"]["failed"]
             )
+            sr_metrics = site_repl_status.get("Metrics") if isinstance(site_repl_status.get("Metrics"), Mapping) else {}
+            sr_failed = int(sr_metrics.get("failedCount") or sr_metrics.get("failed") or 0)
+            failed_queue_count_after = (
+                int(queues_after.get("replication_failed", 0)) + repl_failed_delta + max(0, sr_failed)
+            )
+
+            bidirectional_loop_events = max(
+                0,
+                len(a_site_vers) - site_repl_writes,
+                len(b_site_vers) - site_repl_writes,
+            )
+            for events in journal_events.values():
+                for ev in events:
+                    if ev.get("event") == "replication_loop_detected" or "replication_loop" in str(ev.get("message", "")).lower():
+                        bidirectional_loop_events += 1
+
+            checkpoint_resumed = False
+            if case_id == "scanner.all-in-one.restart-and-recovery":
+                for st_snap in (*mid_statuses, status_after):
+                    recovery_info = st_snap.get("cycle_recovery") or st_snap.get("checkpoint") or {}
+                    if (
+                        st_snap.get("checkpoint_resumed") is True
+                        or st_snap.get("resumed_from_checkpoint") is True
+                        or (isinstance(recovery_info, Mapping) and (
+                            recovery_info.get("resumed") is True
+                            or bool(recovery_info.get("cursor") or recovery_info.get("last_key"))
+                        ))
+                    ):
+                        checkpoint_resumed = True
+                for events in journal_events.values():
+                    for ev in events:
+                        if (
+                            ev.get("event") in {"scanner_checkpoint_resumed", "checkpoint_resumed"}
+                            or ev.get("resumed_from_checkpoint") is True
+                            or (ev.get("target") == "rustfs::scanner" and ev.get("state") == "resumed")
+                        ):
+                            checkpoint_resumed = True
+
+            last_usage_cycle = usage_snapshots[-1]["snapshot"].get("scanner_cycle") if usage_snapshots else 0
+            final_cycle_num = last_usage_cycle if isinstance(last_usage_cycle, int) and not isinstance(last_usage_cycle, bool) else 0
             if unrec_obs:
+                bitrot_fail_delta = after_sources["bitrot"]["failed"] - before_sources["bitrot"]["failed"]
+                heal_fail_delta = after_sources["heal"]["failed"] - before_sources["heal"]["failed"]
+                journal_isolated = any(
+                    (
+                        ev.get("object") == unrec_obs["key"]
+                        and (
+                            ev.get("state") in {"unrecoverable", "isolated", "skipped", "failed"}
+                            or ev.get("result") in {"unrecoverable", "failed"}
+                        )
+                    )
+                    for events in journal_events.values()
+                    for ev in events
+                )
                 unrec_obs.update(
                     {
-                        "isolated_error_recorded": True,
+                        "isolated_error_recorded": (bitrot_fail_delta > 0 or heal_fail_delta > 0 or journal_isolated),
                         "subsequent_cycles_completed": max(0, final_cycle_num - fence_cycle),
                         "mrf_retry_count": int(queues_after.get("mrf_depth", 0)),
                         "max_allowed_mrf_retries": 5,
-                        "healthy_duties_unblocked": repaired_sha == cold_obj["sha256"],
+                        "healthy_duties_unblocked": (
+                            repaired_sha == cold_obj["sha256"] and len(b_site_vers) >= site_repl_writes
+                        ),
                     }
                 )
 
-            # 8. Perform deterministic bucket cleanup & fleet lease release BEFORE returning!
-            remaining_buckets.extend(self._cleanup_buckets(site_a, self.owned_site_a))
-            remaining_buckets.extend(self._cleanup_buckets(site_b, self.owned_site_b))
+            # 10. Perform deterministic control-plane + bucket cleanup, orphan scan, & fleet lease release!
+            control_plane_errors = self._teardown_control_plane(site_a)
+            remaining_buckets.extend(
+                self._cleanup_buckets(site_a, self.owned_site_a, compliance_wait_until_mono=comp_retain_until_mono)
+            )
+            remaining_buckets.extend(
+                self._cleanup_buckets(site_b, self.owned_site_b, compliance_wait_until_mono=comp_retain_until_mono)
+            )
             remaining_buckets.extend(self._cleanup_buckets(warm_tier, self.owned_tier))
-            cleanup_ok = not remaining_buckets
+            orphan_files = self._scan_orphan_files_on_nodes(bplan.prefix)
+
+            cleanup_ok = not remaining_buckets and not control_plane_errors and not orphan_files
             lease.finish("success" if cleanup_ok else "failure")
+            lease_finished = True
             lease_released = cleanup_ok
             cleanup_status = "PASS" if cleanup_ok and lease_released else "FAIL"
+
+            bitrot_entry: dict[str, Any] = {
+                "bucket": cold_obj["bucket"],
+                "key": cold_obj["key"],
+                "expected_sha256": cold_obj["sha256"],
+                "site_a_repaired_sha256": repaired_sha,
+                "physical_shards_intact": physical_shards_intact,
+                "transitioned_to_tier": transitioned_to_tier,
+                "replicated_to_site_b": replicated_to_site_b,
+                "site_b_sha256": replica_sha,
+            }
+            if transitioned_to_tier:
+                bitrot_entry["warm_tier_sha256"] = warm_tier_sha
 
             return {
                 "case_id": case_id,
@@ -647,32 +1403,32 @@ class LiveAllInOneDriver:
                 "leader_epoch_trace": epoch_trace,
                 "require_checkpoint_resume": case_id == "scanner.all-in-one.restart-and-recovery",
                 "checkpoint_resumed": checkpoint_resumed,
-                "lock_timeout_503_count": 0,
+                "lock_timeout_503_count": self.lock_timeout_503_count,
                 "usage_convergence": {
                     "fence_cycle": fence_cycle,
                     "fence_epoch": fence_epoch,
                     "snapshots": usage_snapshots,
                     "ground_truth_buckets": ground_truth,
                 },
-                "bitrot_propagated_objects": [
-                    {
-                        "bucket": cold_obj["bucket"],
-                        "key": cold_obj["key"],
-                        "expected_sha256": cold_obj["sha256"],
-                        "site_a_repaired_sha256": repaired_sha,
-                        "physical_shards_intact": repaired_sha == cold_obj["sha256"],
-                        "transitioned_to_tier": False,
-                        "replicated_to_site_b": True,
-                        "site_b_sha256": replica_sha,
-                    }
-                ],
+                "bitrot_propagated_objects": [bitrot_entry],
                 "worm_objects": [
+                    {
+                        "bucket": bplan.usage_ilm_bucket,
+                        "key": worm_comp["key"],
+                        "version_id": worm_comp["version_id"],
+                        "protection": "COMPLIANCE",
+                        "retention_mode": observed_comp_mode,
+                        "present_after_test": comp_sha is not None,
+                        "expected_sha256": worm_comp["sha256"],
+                        "observed_sha256": comp_sha,
+                        "delete_attempt_rejected": comp_delete_rejected,
+                    },
                     {
                         "bucket": bplan.usage_ilm_bucket,
                         "key": worm_gov["key"],
                         "version_id": worm_gov["version_id"],
                         "protection": "GOVERNANCE",
-                        "retention_mode": "GOVERNANCE",
+                        "retention_mode": observed_gov_mode,
                         "present_after_test": gov_sha is not None,
                         "expected_sha256": worm_gov["sha256"],
                         "observed_sha256": gov_sha,
@@ -683,7 +1439,7 @@ class LiveAllInOneDriver:
                         "key": worm_lh["key"],
                         "version_id": worm_lh["version_id"],
                         "protection": "LEGAL_HOLD",
-                        "legal_hold_status": "ON",
+                        "legal_hold_status": observed_lh_status,
                         "present_after_test": lh_sha is not None,
                         "expected_sha256": worm_lh["sha256"],
                         "observed_sha256": lh_sha,
@@ -704,8 +1460,8 @@ class LiveAllInOneDriver:
                 },
                 "ilm_replication": {
                     "pending_queue_count_after": int(queues_after.get("replication_depth", 0)),
-                    "failed_queue_count_after": 0,
-                    "bidirectional_loop_events": 0,
+                    "failed_queue_count_after": failed_queue_count_after,
+                    "bidirectional_loop_events": bidirectional_loop_events,
                     "expected_replicated_delete_markers": [repl_dm_key],
                     "observed_replicated_delete_markers": sorted(b_dst_markers),
                     "site_a_final_versions": a_site_vers,
@@ -719,17 +1475,35 @@ class LiveAllInOneDriver:
                 "cleanup": {
                     "status": cleanup_status,
                     "remaining_owned_buckets": remaining_buckets,
-                    "orphan_files": [],
+                    "control_plane_errors": control_plane_errors,
+                    "orphan_files": orphan_files,
                     "lease_released": lease_released,
                     "lingering_mrf_entries": int(queues_after.get("mrf_depth", 0)),
                 },
             }
         finally:
+            for sig, prev in prev_handlers.items():
+                try:
+                    signal.signal(sig, prev)
+                except Exception:  # noqa: BLE001
+                    pass
+            if self._site_replication_enabled or self._configured_remote_targets or self._configured_tier_name:
+                try:
+                    self._teardown_control_plane(site_a)
+                except Exception:  # noqa: BLE001
+                    pass
             if self.owned_site_a or self.owned_site_b or self.owned_tier:
-                self._cleanup_buckets(site_a, self.owned_site_a)
-                self._cleanup_buckets(site_b, self.owned_site_b)
-                self._cleanup_buckets(warm_tier, self.owned_tier)
-            if lease.entered:
+                try:
+                    self._cleanup_buckets(
+                        site_a, self.owned_site_a, compliance_wait_until_mono=comp_retain_until_mono
+                    )
+                    self._cleanup_buckets(
+                        site_b, self.owned_site_b, compliance_wait_until_mono=comp_retain_until_mono
+                    )
+                    self._cleanup_buckets(warm_tier, self.owned_tier)
+                except Exception:  # noqa: BLE001
+                    pass
+            if lease.entered and not lease_finished:
                 try:
                     lease.finish("failure")
                 except Exception:  # noqa: BLE001
@@ -830,7 +1604,7 @@ def execute_case(
         err_file = evidence.save("probe-error", {"verdict": exc.verdict, "reason": str(exc)})
         result["verdict"] = exc.verdict
         result["migration_status"] = "unverified"
-        result["cleanup_status"] = exc.cleanup_status or "PASS"
+        result["cleanup_status"] = exc.cleanup_status if exc.cleanup_status in {"PASS", "FAIL"} else "FAIL"
         result["reason"] = str(exc)
         result["evidence"] = [prefix + err_file]
     except Exception as exc:  # noqa: BLE001 - terminal receipts must capture unexpected failures

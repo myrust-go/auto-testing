@@ -33,6 +33,7 @@ from scripts.perf_gate.report import (
 )
 from scripts.perf_gate.telemetry import (
     TelemetryCollector,
+    compute_diskstats_delta,
     compute_process_delta,
     parse_scanner_status,
 )
@@ -142,6 +143,11 @@ class LivePerfGateDriver:
         mode_switcher: Callable[[dict[str, str]], None] | None = None,
         warp_executor: Callable[..., dict[str, Any]] | None = None,
         collector_factory: Callable[[Path], Any] | None = None,
+        clock_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        readiness_waiter: Callable[[], None] | None = None,
+        readiness_timeout: float = 90.0,
+        ssh_runner: Callable[[str, str], dict[str, Any]] | None = None,
     ) -> None:
         self.hosts = hosts
         self.nodes = nodes
@@ -153,28 +159,25 @@ class LivePerfGateDriver:
         self._mode_switcher = mode_switcher
         self._warp_executor = warp_executor or run_warp_workload
         self._collector_factory = collector_factory
+        self._clock_fn = clock_fn
+        self._sleep_fn = sleep_fn
+        self._readiness_waiter = readiness_waiter
+        self.readiness_timeout = readiness_timeout
+        self._ssh_runner = ssh_runner
+        self.created_buckets: set[str] = set()
+        self._dropin_written = False
 
     def _get_admin_client(self) -> Any:
         if self._admin_client is not None:
             return self._admin_client
-        endpoints = [endpoint_url(h) for h in self.hosts]
+        endpoints = [endpoint_url(h) if "://" in h else endpoint_url(f"http://{h}") for h in self.hosts]
         return Client(endpoints, endpoints, self.evidence)
 
-    def _apply_cluster_env(self, env_overrides: dict[str, str]) -> None:
-        if self._mode_switcher is not None:
-            self._mode_switcher(env_overrides)
-            return
-        dropin = render_systemd_env(env_overrides)
-        for node in self.nodes:
-            script = (
-                "SUDO=''; [ \"$(id -u)\" -ne 0 ] && SUDO='sudo -n'; "
-                "$SUDO mkdir -p /etc/systemd/system/rustfs.service.d; "
-                "cat <<'EOF' | $SUDO tee /etc/systemd/system/rustfs.service.d/99-perf-gate.conf >/dev/null\n"
-                f"{dropin}"
-                "EOF\n"
-                "$SUDO systemctl daemon-reload && $SUDO systemctl restart rustfs"
-            )
-            run_command(
+    def _exec_ssh(self, node: str, script: str, timeout: float = 60.0) -> dict[str, Any]:
+        if self._ssh_runner is not None:
+            res = self._ssh_runner(node, script)
+        else:
+            res = run_command(
                 [
                     "ssh",
                     "-o",
@@ -186,8 +189,132 @@ class LivePerfGateDriver:
                     f"{self.ssh_user}@{node}",
                     script,
                 ],
-                60,
+                timeout,
             )
+        if res.get("timed_out") or int(res.get("exit_code", 0)) != 0:
+            raise ProbeError(
+                f"SSH command failed on {node} (exit={res.get('exit_code')}): "
+                f"{str(res.get('stderr', '')).strip()[:200]}",
+                "INFRA_ERROR",
+                cleanup_status="FAIL",
+            )
+        return res
+
+    def _wait_cluster_ready(self, admin: Any) -> None:
+        if self._readiness_waiter is not None:
+            self._readiness_waiter()
+            return
+        deadline = self._clock_fn() + self.readiness_timeout
+        last_err: Exception | None = None
+        while True:
+            all_ready = True
+            for idx in range(len(self.hosts)):
+                try:
+                    try:
+                        admin.admin("/rustfs/admin/v3/scanner/status", endpoint_index=idx)
+                    except TypeError:
+                        admin.admin("/rustfs/admin/v3/scanner/status")
+                    if hasattr(admin, "s3"):
+                        try:
+                            admin.s3("list-buckets", endpoint_index=idx)
+                        except TypeError:
+                            admin.s3("list-buckets")
+                except Exception as exc:  # noqa: BLE001
+                    all_ready = False
+                    last_err = exc
+                    break
+            if all_ready:
+                return
+            if self._clock_fn() >= deadline:
+                raise ProbeError(
+                    f"Cluster endpoints did not become ready within {self.readiness_timeout}s: {last_err}",
+                    "INFRA_ERROR",
+                    cleanup_status="FAIL",
+                )
+            self._sleep_fn(1.0)
+
+    def _apply_cluster_env(self, env_overrides: dict[str, str], admin: Any | None = None) -> None:
+        adm = admin if admin is not None else self._get_admin_client()
+        if self._mode_switcher is not None:
+            self._mode_switcher(env_overrides)
+            self._wait_cluster_ready(adm)
+            return
+        dropin = render_systemd_env(env_overrides)
+        self._dropin_written = True
+        for node in self.nodes:
+            script = (
+                "set -euo pipefail; "
+                "SUDO=''; [ \"$(id -u)\" -ne 0 ] && SUDO='sudo -n'; "
+                "$SUDO mkdir -p /etc/systemd/system/rustfs.service.d; "
+                "cat <<'EOF' | $SUDO tee /etc/systemd/system/rustfs.service.d/99-perf-gate.conf >/dev/null\n"
+                f"{dropin}"
+                "EOF\n"
+                "$SUDO systemctl daemon-reload && $SUDO systemctl restart rustfs"
+            )
+            self._exec_ssh(node, script, 60.0)
+        self._wait_cluster_ready(adm)
+
+    def _run_tracked_warp(self, method: str, *, bucket: str, **kwargs: Any) -> dict[str, Any]:
+        self.created_buckets.add(bucket)
+        return self._warp_executor(method, bucket=bucket, **kwargs)
+
+    def _cleanup_cluster(self, admin: Any) -> dict[str, Any]:
+        errors: list[str] = []
+        removed_buckets: list[str] = []
+        for bucket in sorted(list(self.created_buckets)):
+            if not hasattr(admin, "s3"):
+                errors.append(f"admin client cannot clean bucket {bucket}: missing s3() interface")
+                continue
+            try:
+                try:
+                    listing = admin.s3("list-object-versions", "--bucket", bucket)
+                    for group in ("Versions", "DeleteMarkers"):
+                        for row in listing.get(group, []) or []:
+                            vid = row.get("VersionId")
+                            args = ["delete-object", "--bucket", bucket, "--key", row["Key"]]
+                            if vid and vid != "null":
+                                args.extend(["--version-id", vid])
+                            admin.s3(*args)
+                except ProbeError:
+                    objs = admin.s3("list-objects-v2", "--bucket", bucket)
+                    for row in objs.get("Contents", []) or []:
+                        admin.s3("delete-object", "--bucket", bucket, "--key", row["Key"])
+                admin.s3("delete-bucket", "--bucket", bucket)
+                self.created_buckets.discard(bucket)
+                removed_buckets.append(bucket)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"bucket {bucket} cleanup failed: {exc}")
+
+        if self._dropin_written:
+            dropin_ok = True
+            for node in self.nodes:
+                script = (
+                    "set -euo pipefail; "
+                    "SUDO=''; [ \"$(id -u)\" -ne 0 ] && SUDO='sudo -n'; "
+                    "$SUDO rm -f /etc/systemd/system/rustfs.service.d/99-perf-gate.conf; "
+                    "$SUDO systemctl daemon-reload && $SUDO systemctl restart rustfs"
+                )
+                try:
+                    self._exec_ssh(node, script, 60.0)
+                except Exception as exc:  # noqa: BLE001
+                    dropin_ok = False
+                    errors.append(f"systemd drop-in cleanup failed on {node}: {exc}")
+            try:
+                self._wait_cluster_ready(admin)
+            except Exception as exc:  # noqa: BLE001
+                dropin_ok = False
+                errors.append(f"post-cleanup cluster readiness failed: {exc}")
+            if dropin_ok:
+                self._dropin_written = False
+
+        cleanup_ok = not errors and not self.created_buckets and not self._dropin_written
+        return {
+            "status": "PASS" if cleanup_ok else "FAIL",
+            "removed_buckets": removed_buckets,
+            "remaining_buckets": sorted(self.created_buckets),
+            "dropin_removed": not self._dropin_written,
+            "errors": errors,
+        }
 
     def _env_for_abba_mode(self, mode: str) -> dict[str, str]:
         mode_u = mode.upper()
@@ -212,15 +339,36 @@ class LivePerfGateDriver:
         for node in self.nodes:
             b_node = start_nodes.get(node)
             a_node = end_nodes.get(node)
-            if not isinstance(b_node, Mapping) or not isinstance(a_node, Mapping):
+            if (
+                not isinstance(b_node, Mapping)
+                or not isinstance(a_node, Mapping)
+                or "error" in b_node
+                or "error" in a_node
+            ):
                 continue
             proc_st = a_node.get("proc_status") or {}
-            if "vm_rss_bytes" in proc_st:
-                rss_vals.append(float(proc_st["vm_rss_bytes"]) / (1024.0 * 1024.0))
-            if raw_elapsed >= 0.05 and b_node.get("proc_stat") and a_node.get("proc_stat"):
+            vm_rss = int(proc_st.get("vm_rss_bytes", 0)) if isinstance(proc_st, Mapping) else 0
+            if vm_rss > 0:
+                rss_vals.append(float(vm_rss) / (1024.0 * 1024.0))
+            raw_cores = a_node.get("nproc") if a_node.get("nproc") is not None else b_node.get("nproc")
+            total_host_cores = (
+                int(raw_cores)
+                if isinstance(raw_cores, (int, float)) and not isinstance(raw_cores, bool)
+                else 1
+            )
+            if total_host_cores <= 0:
+                raise ProbeError(
+                    f"Node {node} reported non-positive total_host_cores={total_host_cores}",
+                    "INFRA_ERROR",
+                    cleanup_status="FAIL",
+                )
+            if raw_elapsed > 0.0 and b_node.get("proc_stat") and a_node.get("proc_stat"):
                 try:
                     delta = compute_process_delta(
-                        _flatten_node_proc(b_node), _flatten_node_proc(a_node), raw_elapsed
+                        _flatten_node_proc(b_node),
+                        _flatten_node_proc(a_node),
+                        raw_elapsed,
+                        total_host_cores=total_host_cores,
                     )
                     cpus.append(float(delta["cpu_pct_of_host"]))
                 except ValueError:
@@ -232,11 +380,45 @@ class LivePerfGateDriver:
             out["rss_mib"] = sum(rss_vals) / len(rss_vals)
         return out
 
+    def _summarize_diskstats_window(
+        self, start_snap: Mapping[str, Any], end_snap: Mapping[str, Any]
+    ) -> dict[str, dict[str, float]]:
+        raw_elapsed = float(end_snap.get("monotonic_s", 0.0)) - float(start_snap.get("monotonic_s", 0.0))
+        if raw_elapsed <= 0.0:
+            return {}
+        per_dev: dict[str, list[dict[str, float]]] = {}
+        start_nodes = start_snap.get("nodes") or {}
+        end_nodes = end_snap.get("nodes") or {}
+        for node in self.nodes:
+            b_node = start_nodes.get(node)
+            a_node = end_nodes.get(node)
+            if not isinstance(b_node, Mapping) or not isinstance(a_node, Mapping):
+                continue
+            b_disks = b_node.get("diskstats")
+            a_disks = a_node.get("diskstats")
+            if not isinstance(b_disks, Mapping) or not isinstance(a_disks, Mapping):
+                continue
+            try:
+                node_delta = compute_diskstats_delta(b_disks, a_disks, raw_elapsed)
+            except ValueError:
+                continue
+            for dev, metrics in node_delta.items():
+                per_dev.setdefault(dev, []).append(metrics)
+        summary: dict[str, dict[str, float]] = {}
+        for dev, entries in per_dev.items():
+            n = float(len(entries))
+            summary[dev] = {
+                metric_key: sum(float(e[metric_key]) for e in entries) / n
+                for metric_key in entries[0]
+            }
+        return summary
+
     def run_case(self, case_id: str) -> dict[str, Any]:
         if not self.hosts or not self.nodes:
             raise ProbeError(
                 "Dedicated performance hosts (--hosts / WARP_HOST) and nodes (--nodes / RUSTFS_NODES) are required",
                 "BLOCKED",
+                cleanup_status="FAIL",
             )
         admin = self._get_admin_client()
         telemetry_path = self.evidence.root / "telemetry.jsonl"
@@ -248,9 +430,11 @@ class LivePerfGateDriver:
                 telemetry_path,
                 interval_seconds=2.0,
                 ssh_user=self.ssh_user,
+                clock_fn=self._clock_fn,
             )
         )
         collector.start()
+        cleanup_done = False
         try:
             if case_id == "perf.scanner-impact-abba":
                 phases: list[dict[str, Any]] = []
@@ -258,7 +442,7 @@ class LivePerfGateDriver:
                 for spec in abba_schedule(self.profile.abba_groups):
                     mode = str(spec["mode"]).upper()
                     if mode != current_mode:
-                        self._apply_cluster_env(self._env_for_abba_mode(mode))
+                        self._apply_cluster_env(self._env_for_abba_mode(mode), admin)
                         current_mode = mode
                     snap_start = collector.collect_once()
                     status_before = (
@@ -269,7 +453,7 @@ class LivePerfGateDriver:
                         sizes = ("default",) if method == "list" else self.profile.object_sizes
                         for size in sizes:
                             workloads.append(
-                                self._warp_executor(
+                                self._run_tracked_warp(
                                     method,
                                     hosts=self.hosts,
                                     bucket=f"perf-{mode.lower()}-g{spec['group']}p{spec['phase']}",
@@ -294,12 +478,15 @@ class LivePerfGateDriver:
                             "scanner_status_after": status_after,
                         }
                     )
-                return {"phases": phases, "cleanup": {"status": "PASS"}}
+                collector.stop()
+                cleanup_report = self._cleanup_cluster(admin)
+                cleanup_done = True
+                return {"phases": phases, "cleanup": cleanup_report}
 
             if case_id == "perf.scanner-speed-budget-compliance":
                 # Measure baseline foreground P99 with scanner disabled first.
-                self._apply_cluster_env({"RUSTFS_SCANNER_ENABLED": "false"})
-                base_wl = self._warp_executor(
+                self._apply_cluster_env({"RUSTFS_SCANNER_ENABLED": "false"}, admin)
+                base_wl = self._run_tracked_warp(
                     "mixed",
                     hosts=self.hosts,
                     bucket="perf-speed-baseline",
@@ -315,10 +502,11 @@ class LivePerfGateDriver:
                 for speed in SPEED_PROFILES:
                     env = dict(DEFAULT_ALL_IN_ONE_ENV)
                     env["RUSTFS_SCANNER_SPEED"] = speed
-                    self._apply_cluster_env(env)
+                    self._apply_cluster_env(env, admin)
+                    snap_start = collector.collect_once()
                     st_before = parse_scanner_status(admin.admin("/rustfs/admin/v3/scanner/status"))
-                    t0 = time.monotonic()
-                    wl = self._warp_executor(
+                    t0 = self._clock_fn()
+                    wl = self._run_tracked_warp(
                         "mixed",
                         hosts=self.hosts,
                         bucket=f"perf-speed-{speed}",
@@ -329,8 +517,9 @@ class LivePerfGateDriver:
                         objects=self.profile.get_objects,
                         warp_bin=self.warp_bin,
                     )
-                    elapsed_s = max(0.001, time.monotonic() - t0)
+                    elapsed_s = max(0.001, self._clock_fn() - t0)
                     raw_after = admin.admin("/rustfs/admin/v3/scanner/status")
+                    snap_end = collector.collect_once()
                     st_after = parse_scanner_status(raw_after)
                     scanned_delta = max(0, st_after["objects_scanned"] - st_before["objects_scanned"])
                     speed_runs.append(
@@ -339,23 +528,29 @@ class LivePerfGateDriver:
                             "scan_objects_per_sec": scanned_delta / elapsed_s,
                             "foreground_p99_ratio": float(wl["latency_ms"]["p99"]) / base_p99,
                             "scanner_status": raw_after,
+                            "diskstats_delta": self._summarize_diskstats_window(snap_start, snap_end),
                         }
                     )
-                return {"speed_runs": speed_runs, "cleanup": {"status": "PASS"}}
+                collector.stop()
+                cleanup_report = self._cleanup_cluster(admin)
+                cleanup_done = True
+                return {"speed_runs": speed_runs, "cleanup": cleanup_report}
 
             if case_id in {"perf.scanner-soak-6h", "perf.scanner-soak-24h"}:
                 target_hours = 24.0 if case_id.endswith("24h") else 6.0
-                effective_hours = float(
-                    os.environ.get("RUSTFS_SOAK_HOURS_OVERRIDE", str(target_hours))
-                )
-                windows = max(4, int(os.environ.get("RUSTFS_SOAK_WINDOWS", "12")))
-                self._apply_cluster_env(dict(DEFAULT_ALL_IN_ONE_ENV))
+                min_windows = max(4, int(os.environ.get("RUSTFS_SOAK_MIN_WINDOWS", "4")))
+                self._apply_cluster_env(dict(DEFAULT_ALL_IN_ONE_ENV), admin)
                 status_before = admin.admin("/rustfs/admin/v3/scanner/status")
                 soak_samples: list[dict[str, Any]] = []
-                start_mono = time.monotonic()
-                step_hours = effective_hours / float(max(1, windows - 1))
-                for idx in range(windows):
-                    wl = self._warp_executor(
+                start_mono = self._clock_fn()
+                idx = 0
+                while (
+                    len(soak_samples) < min_windows
+                    or (self._clock_fn() - start_mono) < target_hours * 3600.0
+                    or (soak_samples[-1]["elapsed_hours"] - soak_samples[0]["elapsed_hours"]) < target_hours * 0.95
+                ):
+                    iter_start = self._clock_fn()
+                    wl = self._run_tracked_warp(
                         "mixed",
                         hosts=self.hosts,
                         bucket="perf-soak-mixed",
@@ -370,18 +565,34 @@ class LivePerfGateDriver:
                     st_raw = admin.admin("/rustfs/admin/v3/scanner/status")
                     st = parse_scanner_status(st_raw)
                     node_metrics: dict[str, dict[str, Any]] = {}
-                    for node, ninfo in (host_snap.get("nodes") or {}).items():
-                        if isinstance(ninfo, Mapping):
-                            proc_st = ninfo.get("proc_status") or {}
-                            node_metrics[node] = {
-                                "rss_mib": float(proc_st.get("vm_rss_bytes", 0)) / (1024.0 * 1024.0),
-                                "fd_count": int(ninfo.get("fd_count", 0)),
-                            }
-                    elapsed_h = max((time.monotonic() - start_mono) / 3600.0, idx * step_hours)
+                    node_errors: dict[str, str] = {}
+                    raw_nodes = host_snap.get("nodes") or {}
+                    for node in self.nodes:
+                        ninfo = raw_nodes.get(node)
+                        if not isinstance(ninfo, Mapping):
+                            node_errors[node] = "missing node telemetry snapshot"
+                            continue
+                        if "error" in ninfo:
+                            node_errors[node] = str(ninfo["error"])
+                            continue
+                        proc_st = ninfo.get("proc_status")
+                        vm_rss = int(proc_st.get("vm_rss_bytes", 0)) if isinstance(proc_st, Mapping) else 0
+                        fd_cnt = int(ninfo.get("fd_count", -1))
+                        if not isinstance(proc_st, Mapping) or vm_rss <= 0 or fd_cnt < 0:
+                            node_errors[node] = (
+                                f"invalid proc_status/fd telemetry (vm_rss_bytes={vm_rss}, fd_count={fd_cnt})"
+                            )
+                            continue
+                        node_metrics[node] = {
+                            "rss_mib": float(vm_rss) / (1024.0 * 1024.0),
+                            "fd_count": fd_cnt,
+                        }
+                    elapsed_h = (self._clock_fn() - start_mono) / 3600.0
                     soak_samples.append(
                         {
                             "elapsed_hours": elapsed_h,
                             "nodes": node_metrics,
+                            "node_errors": node_errors,
                             "cycle_duration_seconds": st["cycle_duration_seconds"],
                             "p99_ms": float(wl["latency_ms"]["p99"]),
                             "p999_ms": float(wl["latency_ms"]["p999"]),
@@ -389,19 +600,41 @@ class LivePerfGateDriver:
                             "queues": st["queues"],
                         }
                     )
+                    idx += 1
+                    if (
+                        len(soak_samples) < min_windows
+                        or (self._clock_fn() - start_mono) < target_hours * 3600.0
+                        or (soak_samples[-1]["elapsed_hours"] - soak_samples[0]["elapsed_hours"]) < target_hours * 0.95
+                    ) and self._clock_fn() <= iter_start:
+                        self._sleep_fn(1.0)
+                        if self._clock_fn() <= iter_start:
+                            raise ProbeError(
+                                "Monotonic clock did not advance during soak execution",
+                                "INFRA_ERROR",
+                                cleanup_status="FAIL",
+                            )
+
                 status_after = admin.admin("/rustfs/admin/v3/scanner/status")
                 final_usage = admin.admin("/rustfs/admin/v3/datausageinfo")
+                collector.stop()
+                cleanup_report = self._cleanup_cluster(admin)
+                cleanup_done = True
                 return {
                     "samples": soak_samples,
                     "scanner_status_before": status_before,
                     "scanner_status_after": status_after,
                     "final_datausageinfo": final_usage,
-                    "cleanup": {"status": "PASS"},
+                    "cleanup": cleanup_report,
                 }
 
             raise ValueError(f"unsupported perf gate case: {case_id}")
         finally:
             collector.stop()
+            if not cleanup_done:
+                try:
+                    self._cleanup_cluster(admin)
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def execute_perf_case(
@@ -457,9 +690,14 @@ def execute_perf_case(
         )
         eval_file = evidence.save("gate-evaluation", evaluation)
 
-        cleanup_info = collected.get("cleanup") or {"status": "PASS"}
-        cleanup_status = "PASS" if cleanup_info.get("status") == "PASS" else "FAIL"
-        cleanup_file = evidence.save("cleanup", {"status": cleanup_status, **cleanup_info})
+        cleanup_raw = collected.get("cleanup")
+        cleanup_status = (
+            "PASS"
+            if isinstance(cleanup_raw, Mapping) and cleanup_raw.get("status") == "PASS"
+            else "FAIL"
+        )
+        cleanup_info = dict(cleanup_raw) if isinstance(cleanup_raw, Mapping) else {"reason": "missing cleanup report"}
+        cleanup_file = evidence.save("cleanup", {**cleanup_info, "status": cleanup_status})
 
         dashboard = build_dashboard_report(
             case_id,
@@ -468,7 +706,11 @@ def execute_perf_case(
             metadata={"workload_profile": workload_profile, "media": media, "environment_profile": environment_profile},
         )
         dash_file = evidence.save("dashboard-report", dashboard)
-        _atomic_write_json(artifacts_dir / "dashboard-report.json", dashboard)
+        _atomic_write_json(artifacts_dir / f"dashboard-report-{case_id}.json", dashboard)
+        _atomic_write_json(
+            artifacts_dir / "dashboard-report.json",
+            {**dashboard, "cases": {case_id: dashboard}},
+        )
 
         evidence_files = [prefix + eval_file, prefix + dash_file, prefix + obs_file]
         receipt = build_validation_receipt(
@@ -494,7 +736,7 @@ def execute_perf_case(
             "verdict": exc.verdict,
             "started_at": started_at,
             "finished_at": utc_now(),
-            "cleanup_status": exc.cleanup_status or "PASS",
+            "cleanup_status": exc.cleanup_status if exc.cleanup_status in {"PASS", "FAIL"} else "FAIL",
             "provenance": dict(provenance),
             "assertions": [],
             "evidence": [prefix + err_file],
@@ -537,9 +779,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--profile",
-        choices=("smoke", "nightly", "weekly"),
+        choices=("smoke", "nightly", "weekly", "monthly"),
         default=os.environ.get("RUSTFS_PERF_GATE_PROFILE", "nightly"),
-        help="Workload scale profile (smoke=2k, nightly=50k, weekly=200k objects)",
+        help="Workload scale profile (smoke=2k, nightly=50k, weekly=200k, monthly=250k objects)",
     )
     parser.add_argument(
         "--environment-profile",
@@ -547,8 +789,17 @@ def main(argv: list[str] | None = None) -> int:
         default="performance-4x4-dedicated",
         help="Target environment recorded in validation receipt",
     )
-    parser.add_argument("--media", choices=("flash", "hdd"), default="flash")
-    parser.add_argument("--baseline-json", type=Path, help="Optional historical release baseline JSON")
+    parser.add_argument(
+        "--media",
+        choices=("flash", "hdd"),
+        default=os.environ.get("RUSTFS_PERF_MEDIA", "flash"),
+    )
+    parser.add_argument(
+        "--baseline-json",
+        type=Path,
+        default=(Path(os.environ["RUSTFS_PERF_BASELINE"]) if os.environ.get("RUSTFS_PERF_BASELINE") else None),
+        help="Optional historical release baseline JSON",
+    )
     parser.add_argument("--observations-file", type=Path, help="Pre-recorded JSON observations for offline evaluation")
     parser.add_argument("--rc-bin", default=os.environ.get("RUSTFS_RC_BIN", "rc"))
     parser.add_argument("--binary-sha256", help="Override candidate binary SHA-256")
@@ -627,6 +878,7 @@ def main(argv: list[str] | None = None) -> int:
 
         results: list[dict[str, Any]] = []
         evaluations: dict[str, dict[str, Any]] = {}
+        dashboards: dict[str, dict[str, Any]] = {}
         for case_id in selected:
             receipt, ev = execute_perf_case(
                 case_id,
@@ -642,6 +894,29 @@ def main(argv: list[str] | None = None) -> int:
             )
             results.append(receipt)
             evaluations[case_id] = ev
+            per_case_dash = args.artifacts_dir / f"dashboard-report-{case_id}.json"
+            if per_case_dash.is_file():
+                dashboards[case_id] = json.loads(per_case_dash.read_text(encoding="utf-8"))
+
+        aggregated_dashboard: dict[str, Any] = {
+            "schema_version": 1,
+            "report_type": "scanner-performance-gate",
+            "generated_at": utc_now(),
+            "verdict": "PASS" if all(res["verdict"] == "PASS" for res in results) else "FAIL",
+            "selected_cases": selected,
+            "provenance": dict(provenance),
+            "metadata": {
+                "workload_profile": args.profile,
+                "media": args.media,
+                "environment_profile": args.environment_profile,
+            },
+            "cases": dashboards,
+        }
+        if len(selected) == 1 and selected[0] in dashboards:
+            single = dashboards[selected[0]]
+            aggregated_dashboard["case_id"] = single["case_id"]
+            aggregated_dashboard["evaluation"] = single["evaluation"]
+        _atomic_write_json(args.artifacts_dir / "dashboard-report.json", aggregated_dashboard)
 
         markdown = render_markdown_summary(results, evaluations)
         (args.artifacts_dir / "summary.md").write_text(markdown, encoding="utf-8")

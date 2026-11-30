@@ -71,6 +71,18 @@ WORKLOAD_PROFILES: dict[str, WorkloadProfile] = {
         namespace_depth=5,
         namespace_fanout=10,
     ),
+    "monthly": WorkloadProfile(
+        name="monthly",
+        seed_objects=250_000,
+        object_sizes=("4KiB", "256KiB", "4MiB"),
+        methods=("put", "get", "mixed", "list"),
+        concurrency=64,
+        duration="10m",
+        get_objects=10_000,
+        abba_groups=2,
+        namespace_depth=5,
+        namespace_fanout=10,
+    ),
 }
 
 _SIZE_UNITS: dict[str, int] = {
@@ -276,33 +288,124 @@ def build_warp_command(
     return cmd
 
 
+def _coerce_finite_nonneg_float(raw: Any, *, field_name: str) -> float | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"boolean value not allowed for {field_name}: {raw!r}")
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            val = float(text)
+        except ValueError as exc:
+            raise ValueError(f"non-numeric value for {field_name}: {raw!r}") from exc
+    else:
+        raise ValueError(f"unsupported value type for {field_name}: {raw!r}")
+    if not math.isfinite(val) or val < 0:
+        raise ValueError(f"non-finite or negative value for {field_name}: {raw!r}")
+    return val
+
+
+def _extract_scaled_duration_ms(
+    row: Mapping[str, Any],
+    field_scales: Sequence[tuple[str, float]],
+    *,
+    string_fields: Sequence[str] = (),
+) -> float | None:
+    for field_name, scale_to_ms in field_scales:
+        if field_name not in row:
+            continue
+        raw = row[field_name]
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, bool):
+            raise ValueError(f"boolean duration value in {field_name}: {raw!r}")
+        if isinstance(raw, (int, float)):
+            val = float(raw)
+            if not math.isfinite(val) or val < 0:
+                raise ValueError(f"invalid numeric duration in {field_name}: {raw!r}")
+            return val * scale_to_ms
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                continue
+            try:
+                val = float(text)
+            except ValueError:
+                return parse_duration_ms(text)
+            if not math.isfinite(val) or val < 0:
+                raise ValueError(f"invalid numeric duration in {field_name}: {raw!r}")
+            return val * scale_to_ms
+        raise ValueError(f"unsupported duration value in {field_name}: {raw!r}")
+
+    for sfield in string_fields:
+        if sfield not in row:
+            continue
+        raw = row[sfield]
+        if raw is None or raw == "":
+            continue
+        if not isinstance(raw, str):
+            raise ValueError(
+                f"unitless numeric {sfield!r} is ambiguous; use explicit *_ns/*_us/*_ms/*_s field or string unit"
+            )
+        text = raw.strip()
+        if not text:
+            continue
+        try:
+            float(text)
+        except ValueError:
+            return parse_duration_ms(text)
+        raise ValueError(
+            f"unitless numeric string {sfield!r}={raw!r} is ambiguous; include an explicit unit suffix"
+        )
+    return None
+
+
 def _extract_sample_duration_ms(row: Mapping[str, Any]) -> float | None:
-    if "duration_ms" in row and row["duration_ms"] not in (None, ""):
-        return parse_duration_ms(float(row["duration_ms"]) if isinstance(row["duration_ms"], str) and row["duration_ms"].replace(".", "", 1).isdigit() else row["duration_ms"])
-    if "duration_ns" in row and row["duration_ns"] not in (None, ""):
-        return float(row["duration_ns"]) / 1e6
-    if "duration" in row and row["duration"] not in (None, ""):
-        raw = row["duration"]
-        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-            # Warp JSON emits nanoseconds when numeric duration is large (>= 1e4).
-            return float(raw) / 1e6 if raw >= 10_000 else float(raw)
-        return parse_duration_ms(raw)
-    if "start_ns" in row and "end_ns" in row:
-        delta = float(row["end_ns"]) - float(row["start_ns"])
-        if delta >= 0:
-            return delta / 1e6
+    explicit = _extract_scaled_duration_ms(
+        row,
+        (
+            ("duration_ms", 1.0),
+            ("latency_ms", 1.0),
+            ("duration_us", 1e-3),
+            ("latency_us", 1e-3),
+            ("duration_ns", 1e-6),
+            ("latency_ns", 1e-6),
+            ("duration_s", 1e3),
+            ("latency_s", 1e3),
+        ),
+        string_fields=("duration", "latency"),
+    )
+    if explicit is not None:
+        return explicit
+    start_ns = _coerce_finite_nonneg_float(row.get("start_ns"), field_name="start_ns")
+    end_ns = _coerce_finite_nonneg_float(row.get("end_ns"), field_name="end_ns")
+    if start_ns is not None and end_ns is not None:
+        if end_ns < start_ns:
+            raise ValueError(f"end_ns ({end_ns}) preceded start_ns ({start_ns})")
+        return (end_ns - start_ns) / 1e6
     return None
 
 
 def _extract_sample_ttfb_ms(row: Mapping[str, Any]) -> float | None:
-    if "ttfb_ms" in row and row["ttfb_ms"] not in (None, ""):
-        raw = row["ttfb_ms"]
-        return float(raw) if isinstance(raw, (int, float)) or (isinstance(raw, str) and raw.replace(".", "", 1).isdigit()) else parse_duration_ms(raw)
-    if "ttfb_ns" in row and row["ttfb_ns"] not in (None, ""):
-        return float(row["ttfb_ns"]) / 1e6
-    if "first_byte_ms" in row and row["first_byte_ms"] not in (None, ""):
-        return float(row["first_byte_ms"])
-    return None
+    return _extract_scaled_duration_ms(
+        row,
+        (
+            ("ttfb_ms", 1.0),
+            ("first_byte_ms", 1.0),
+            ("ttfb_us", 1e-3),
+            ("first_byte_us", 1e-3),
+            ("ttfb_ns", 1e-6),
+            ("first_byte_ns", 1e-6),
+            ("ttfb_s", 1e3),
+            ("first_byte_s", 1e3),
+        ),
+        string_fields=("ttfb", "first_byte"),
+    )
 
 
 def _is_error_sample(row: Mapping[str, Any]) -> bool:
@@ -348,16 +451,18 @@ def _summarize_raw_samples(
         size_val = row.get("bytes")
         if size_val is None:
             size_val = row.get("size")
-        if size_val not in (None, ""):
-            total_bytes += int(float(size_val))
+        coerced_size = _coerce_finite_nonneg_float(size_val, field_name="bytes")
+        if coerced_size is not None:
+            total_bytes += int(coerced_size)
         if _is_error_sample(row):
             errors += 1
         code = row.get("http_status") or row.get("status_code")
         if str(code) == "503":
             status_503 += 1
         for ts_field, scale in (("start_ns", 1e-9), ("end_ns", 1e-9), ("timestamp_ms", 1e-3), ("timestamp_s", 1.0)):
-            if row.get(ts_field) not in (None, ""):
-                timestamps_s.append(float(row[ts_field]) * scale)
+            ts_val = _coerce_finite_nonneg_float(row.get(ts_field), field_name=ts_field)
+            if ts_val is not None:
+                timestamps_s.append(ts_val * scale)
 
     if not latencies:
         raise ValueError("warp sample payload contained no valid latency measurements")
@@ -560,6 +665,272 @@ def parse_warp_text_report(
     }
 
 
+def _summary_latency_value_ms(
+    container: Mapping[str, Any],
+    candidates: Sequence[tuple[str, float]],
+) -> float | None:
+    for key, scale in candidates:
+        if key not in container:
+            continue
+        raw = container[key]
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, bool):
+            raise ValueError(f"boolean latency metric {key!r} in warp summary JSON")
+        if isinstance(raw, (int, float)):
+            val = float(raw)
+            if not math.isfinite(val) or val < 0:
+                raise ValueError(f"invalid latency metric {key!r}={raw!r} in warp summary JSON")
+            return val * scale
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                continue
+            try:
+                val = float(text)
+            except ValueError:
+                return parse_duration_ms(text)
+            if not math.isfinite(val) or val < 0:
+                raise ValueError(f"invalid latency metric {key!r}={raw!r} in warp summary JSON")
+            return val * scale
+    return None
+
+
+def parse_warp_summary_json(
+    stdout_text: str,
+    *,
+    method: str,
+    object_size: str,
+    concurrency: int = 64,
+) -> dict[str, Any]:
+    """Parse real `warp --json` aggregate summary JSON output from stdout."""
+
+    stripped = stdout_text.strip()
+    if not stripped:
+        raise ValueError("empty warp stdout JSON")
+
+    summary_candidates: list[Mapping[str, Any]] = []
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, Mapping):
+            summary_candidates.append(parsed)
+    except json.JSONDecodeError:
+        for line in stripped.splitlines():
+            line = line.strip()
+            if not line or not line.startswith("{"):
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(item, Mapping):
+                summary_candidates.append(item)
+
+    summary_obj: Mapping[str, Any] | None = None
+    summary_markers = {"total", "total_Gate", "by_op_type", "throughput", "latencies", "requests_by_client"}
+    for item in reversed(summary_candidates):
+        if any(k in item for k in summary_markers):
+            summary_obj = item
+            break
+    if summary_obj is None:
+        raise ValueError("stdout JSON is not a warp aggregate summary object")
+
+    section: Mapping[str, Any] = summary_obj
+    by_op = summary_obj.get("by_op_type")
+    if method.lower() != "mixed" and isinstance(by_op, Mapping):
+        for k, v in by_op.items():
+            if str(k).lower() == method.lower() and isinstance(v, Mapping):
+                section = v
+                break
+        else:
+            if isinstance(summary_obj.get("total"), Mapping):
+                section = summary_obj["total"]
+            elif isinstance(summary_obj.get("total_Gate"), Mapping):
+                section = summary_obj["total_Gate"]
+    else:
+        if isinstance(summary_obj.get("total"), Mapping):
+            section = summary_obj["total"]
+        elif isinstance(summary_obj.get("total_Gate"), Mapping):
+            section = summary_obj["total_Gate"]
+        elif isinstance(by_op, Mapping):
+            for k, v in by_op.items():
+                if str(k).lower() in {"total", method.lower()} and isinstance(v, Mapping):
+                    section = v
+                    break
+
+    tp_block = section.get("throughput") if isinstance(section.get("throughput"), Mapping) else section
+    ops_per_sec: float | None = None
+    for ops_key in ("obj_per_sec", "ops_per_sec", "objects_per_sec"):
+        if ops_key in tp_block and tp_block[ops_key] not in (None, ""):
+            ops_per_sec = _coerce_finite_nonneg_float(tp_block[ops_key], field_name=ops_key)
+            break
+        if ops_key in section and section[ops_key] not in (None, ""):
+            ops_per_sec = _coerce_finite_nonneg_float(section[ops_key], field_name=ops_key)
+            break
+
+    throughput_mib_s: float | None = None
+    for bps_key, scale in (
+        ("bytes_per_sec", 1.0 / (1024.0 * 1024.0)),
+        ("bps", 1.0 / (1024.0 * 1024.0)),
+        ("throughput_mib_s", 1.0),
+    ):
+        for src in (tp_block, section, summary_obj):
+            if isinstance(src, Mapping) and bps_key in src and src[bps_key] not in (None, ""):
+                val = _coerce_finite_nonneg_float(src[bps_key], field_name=bps_key)
+                if val is not None:
+                    throughput_mib_s = val * scale
+                    break
+        if throughput_mib_s is not None:
+            break
+
+    duration_seconds: float | None = None
+    for d_key, d_scale in (
+        ("measure_duration_millis", 1e-3),
+        ("duration_millis", 1e-3),
+        ("duration_ms", 1e-3),
+        ("duration_ns", 1e-9),
+        ("duration_seconds", 1.0),
+        ("elapsed_seconds", 1.0),
+    ):
+        for src in (tp_block, section, summary_obj):
+            if isinstance(src, Mapping) and d_key in src and src[d_key] not in (None, ""):
+                val = _coerce_finite_nonneg_float(src[d_key], field_name=d_key)
+                if val is not None and val > 0:
+                    duration_seconds = val * d_scale
+                    break
+        if duration_seconds is not None:
+            break
+
+    lat_block: Mapping[str, Any] = (
+        section.get("latencies")
+        if isinstance(section.get("latencies"), Mapping)
+        else (
+            section.get("requests")
+            if isinstance(section.get("requests"), Mapping)
+            else (
+                summary_obj.get("latencies")
+                if isinstance(summary_obj.get("latencies"), Mapping)
+                else section
+            )
+        )
+    )
+    avg_ms = _summary_latency_value_ms(
+        lat_block, (("avg_ms", 1.0), ("avg_ns", 1e-6), ("avg_us", 1e-3), ("avg_s", 1e3), ("avg", 1.0))
+    )
+    p50_ms = _summary_latency_value_ms(
+        lat_block,
+        (("p50_ms", 1.0), ("median_ms", 1.0), ("p50_ns", 1e-6), ("p50", 1.0), ("50%", 1.0), ("median", 1.0)),
+    )
+    p90_ms = _summary_latency_value_ms(
+        lat_block, (("p90_ms", 1.0), ("90th_ms", 1.0), ("p90_ns", 1e-6), ("p90", 1.0), ("90%", 1.0), ("90th", 1.0))
+    )
+    p95_ms = _summary_latency_value_ms(
+        lat_block, (("p95_ms", 1.0), ("95th_ms", 1.0), ("p95_ns", 1e-6), ("p95", 1.0), ("95%", 1.0), ("95th", 1.0))
+    )
+    p99_ms = _summary_latency_value_ms(
+        lat_block, (("p99_ms", 1.0), ("99th_ms", 1.0), ("p99_ns", 1e-6), ("p99", 1.0), ("99%", 1.0), ("99th", 1.0))
+    )
+    p999_ms = _summary_latency_value_ms(
+        lat_block,
+        (
+            ("p999_ms", 1.0),
+            ("999th_ms", 1.0),
+            ("p99.9_ms", 1.0),
+            ("p999_ns", 1e-6),
+            ("p99.9", 1.0),
+            ("p999", 1.0),
+            ("99.9%", 1.0),
+        ),
+    )
+    min_ms = _summary_latency_value_ms(
+        lat_block, (("min_ms", 1.0), ("fastest_ms", 1.0), ("min_ns", 1e-6), ("min", 1.0), ("fastest", 1.0))
+    )
+    max_ms = _summary_latency_value_ms(
+        lat_block, (("max_ms", 1.0), ("slowest_ms", 1.0), ("max_ns", 1e-6), ("max", 1.0), ("slowest", 1.0))
+    )
+
+    if ops_per_sec is None or None in (p50_ms, p90_ms, p99_ms):
+        raise ValueError("incomplete warp summary JSON metrics (missing ops_per_sec or p50/p90/p99)")
+    assert p50_ms is not None and p90_ms is not None and p99_ms is not None
+
+    if throughput_mib_s is None:
+        throughput_mib_s = (
+            0.0
+            if method.lower() == "list"
+            else (ops_per_sec * parse_size_bytes(object_size)) / (1024.0 * 1024.0)
+        )
+
+    total_reqs = 0
+    for r_src in (section, summary_obj):
+        if isinstance(r_src.get("total_requests"), int) and not isinstance(r_src.get("total_requests"), bool):
+            total_reqs = max(total_reqs, int(r_src["total_requests"]))
+        rbc = r_src.get("requests_by_client")
+        if isinstance(rbc, Mapping):
+            for v in rbc.values():
+                if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                    total_reqs += v
+                elif isinstance(v, Sequence) and not isinstance(v, (str, bytes)):
+                    total_reqs += len(v)
+
+    errors = 0
+    status_503 = 0
+    for e_src in (section, tp_block, summary_obj):
+        if not isinstance(e_src, Mapping):
+            continue
+        raw_err = e_src.get("errors")
+        if isinstance(raw_err, int) and not isinstance(raw_err, bool):
+            errors = max(errors, raw_err)
+        elif isinstance(raw_err, list):
+            errors = max(errors, len(raw_err))
+            status_503 += sum(1 for item in raw_err if "503" in str(item) or "serviceunavailable" in str(item).lower())
+        elif isinstance(raw_err, Mapping):
+            cnt = _coerce_finite_nonneg_float(raw_err.get("count", raw_err.get("total")), field_name="errors.count")
+            if cnt is not None:
+                errors = max(errors, int(cnt))
+            s503 = _coerce_finite_nonneg_float(raw_err.get("503", raw_err.get("http_503_count")), field_name="errors.503")
+            if s503 is not None:
+                status_503 = max(status_503, int(s503))
+        if "http_503_count" in e_src and e_src["http_503_count"] not in (None, ""):
+            c503 = _coerce_finite_nonneg_float(e_src["http_503_count"], field_name="http_503_count")
+            if c503 is not None:
+                status_503 = max(status_503, int(c503))
+
+    ttfb_block = section.get("ttfb") or section.get("first_byte") or summary_obj.get("ttfb")
+    ttfb_ms = None
+    if isinstance(ttfb_block, Mapping):
+        t_avg = _summary_latency_value_ms(ttfb_block, (("avg_ms", 1.0), ("avg", 1.0)))
+        t_p99 = _summary_latency_value_ms(ttfb_block, (("p99_ms", 1.0), ("99th_ms", 1.0), ("p99", 1.0), ("99%", 1.0)))
+        t_max = _summary_latency_value_ms(ttfb_block, (("max_ms", 1.0), ("worst_ms", 1.0), ("max", 1.0), ("worst", 1.0)))
+        if t_avg is not None:
+            ttfb_ms = {"avg": t_avg, "p99": t_p99 if t_p99 is not None else t_avg, "max": t_max if t_max is not None else (t_p99 or t_avg)}
+
+    denom = max(1, total_reqs) if total_reqs > 0 else (errors if errors > 0 else 1)
+    return {
+        "method": method,
+        "object_size": object_size,
+        "concurrency": concurrency,
+        "duration_seconds": duration_seconds,
+        "sample_count": total_reqs,
+        "error_count": errors,
+        "http_503_count": status_503,
+        "error_rate": (errors / denom) if errors > 0 else 0.0,
+        "ops_per_sec": ops_per_sec,
+        "throughput_mib_s": throughput_mib_s,
+        "latency_ms": {
+            "avg": avg_ms if avg_ms is not None else p50_ms,
+            "min": min_ms if min_ms is not None else p50_ms,
+            "p50": p50_ms,
+            "p90": p90_ms,
+            "p95": p95_ms if p95_ms is not None else (p90_ms + p99_ms) / 2.0,
+            "p99": p99_ms,
+            "p999": p999_ms if p999_ms is not None else (max_ms if max_ms is not None else p99_ms),
+            "max": max_ms if max_ms is not None else (p999_ms if p999_ms is not None else p99_ms),
+        },
+        "ttfb_ms": ttfb_ms,
+        "source_format": "warp-summary-json",
+    }
+
+
 def load_warp_samples_file(
     path: Path,
     *,
@@ -589,13 +960,21 @@ def load_warp_samples_file(
         )
     text = path.read_text(encoding="utf-8")
     if name.endswith((".json", ".jsonl")):
-        return parse_warp_json_samples(
-            text,
-            method=method,
-            object_size=object_size,
-            concurrency=concurrency,
-            duration_seconds=duration_seconds,
-        )
+        try:
+            return parse_warp_json_samples(
+                text,
+                method=method,
+                object_size=object_size,
+                concurrency=concurrency,
+                duration_seconds=duration_seconds,
+            )
+        except ValueError:
+            return parse_warp_summary_json(
+                text,
+                method=method,
+                object_size=object_size,
+                concurrency=concurrency,
+            )
     if name.endswith(".csv"):
         return parse_warp_csv_samples(
             text,
@@ -626,7 +1005,7 @@ def run_warp_workload(
     warp_bin: str = "warp",
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Execute one live warp workload and parse raw samples or text output."""
+    """Execute one live warp workload and parse benchdata samples and/or summary JSON."""
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -659,22 +1038,79 @@ def run_warp_workload(
             f"warp {method} ({object_size}) exited with code {completed.returncode}: "
             f"{completed.stderr.strip()[:400]}"
         )
-    try:
-        metrics = parse_warp_json_samples(
-            completed.stdout,
-            method=method,
-            object_size=object_size,
-            concurrency=concurrency,
-        )
-    except (ValueError, json.JSONDecodeError):
-        metrics = parse_warp_text_report(
-            completed.stdout,
-            method=method,
-            object_size=object_size,
-            concurrency=concurrency,
-        )
+
+    bench_candidates = (
+        Path(f"{benchdata}.csv.zst"),
+        Path(f"{benchdata}.csv"),
+        Path(f"{benchdata}.json"),
+        Path(f"{benchdata}.jsonl"),
+        benchdata,
+    )
+    bench_metrics: dict[str, Any] | None = None
+    bench_file_used: Path | None = None
+    for candidate in bench_candidates:
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            bench_metrics = load_warp_samples_file(
+                candidate,
+                method=method,
+                object_size=object_size,
+                concurrency=concurrency,
+            )
+            bench_file_used = candidate
+            break
+
+    summary_metrics: dict[str, Any] | None = None
+    if completed.stdout.strip():
+        try:
+            summary_metrics = parse_warp_summary_json(
+                completed.stdout,
+                method=method,
+                object_size=object_size,
+                concurrency=concurrency,
+            )
+        except (ValueError, json.JSONDecodeError):
+            summary_metrics = None
+
+    if bench_metrics is not None and summary_metrics is not None:
+        merged = dict(bench_metrics)
+        if summary_metrics.get("ops_per_sec", 0.0) > 0:
+            merged["ops_per_sec"] = summary_metrics["ops_per_sec"]
+        if summary_metrics.get("throughput_mib_s", 0.0) > 0:
+            merged["throughput_mib_s"] = summary_metrics["throughput_mib_s"]
+        if summary_metrics.get("duration_seconds"):
+            merged["duration_seconds"] = summary_metrics["duration_seconds"]
+        err_cnt = max(int(bench_metrics.get("error_count", 0)), int(summary_metrics.get("error_count", 0)))
+        http_503 = max(int(bench_metrics.get("http_503_count", 0)), int(summary_metrics.get("http_503_count", 0)))
+        sample_cnt = max(1, int(bench_metrics.get("sample_count", 0)))
+        merged["error_count"] = err_cnt
+        merged["http_503_count"] = http_503
+        merged["error_rate"] = err_cnt / sample_cnt if err_cnt > 0 else 0.0
+        merged["source_format"] = "benchdata+summary-json"
+        metrics = merged
+    elif bench_metrics is not None:
+        metrics = bench_metrics
+    elif summary_metrics is not None:
+        metrics = summary_metrics
+    else:
+        try:
+            metrics = parse_warp_json_samples(
+                completed.stdout,
+                method=method,
+                object_size=object_size,
+                concurrency=concurrency,
+            )
+        except (ValueError, json.JSONDecodeError):
+            metrics = parse_warp_text_report(
+                completed.stdout,
+                method=method,
+                object_size=object_size,
+                concurrency=concurrency,
+            )
+
     metrics["command"] = cmd
     metrics["stdout_file"] = str(stdout_path)
+    if bench_file_used is not None:
+        metrics["benchdata_file"] = str(bench_file_used)
     return metrics
 
 

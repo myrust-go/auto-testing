@@ -399,8 +399,14 @@ def render_systemd_env(env: Mapping[str, str]) -> str:
 
     lines = ["[Service]"]
     for key in sorted(env):
-        value = str(env[key]).replace('"', '\\"')
-        lines.append(f'Environment="{key}={value}"')
+        key_str = str(key)
+        raw_val = str(env[key])
+        if "\n" in key_str or "\r" in key_str or "\n" in raw_val or "\r" in raw_val:
+            raise ValueError("systemd environment keys and values must not contain CR or LF")
+        if not key_str or "=" in key_str:
+            raise ValueError(f"invalid systemd environment key: {key_str!r}")
+        value = raw_val.replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'Environment="{key_str}={value}"')
     return "\n".join(lines) + "\n"
 
 
