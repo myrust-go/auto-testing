@@ -108,6 +108,14 @@ The S3 script tests run the same live case when `RUSTFS_BIN` points to a candida
 
 Run `python3 scripts/mrf_long_root_refresh.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and boto3. The `admin.mrf-long-root-refresh` case starts a four-disk instance with a 257-byte root access key, seeds a committed unbound MRF snapshot, verifies that `POST /rustfs/admin/v4/heal/mrf/responsibilities/actions` `refresh` returns 200 `refreshed`, and checks that `acceptUnverifiedRisk` still caps persisted operator identities at 256 bytes.
 
+## Admin heal timeout follow-up admission
+
+Run `python3 scripts/heal_timeout_followup.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ (stdlib only). The `admin.heal-timeout-followup` case starts a four-disk instance with `RUSTFS_HEAL_TASK_TIMEOUT_SECS=0`, confirms a non-`forceStart` cluster heal terminates as `stopped` (`aborted`/`deadline`) and retires its pending `root-heal-<token>.json` into a durable `Timeout` terminal receipt, checks that a follow-up non-`forceStart` admin heal returns HTTP 200 instead of HTTP 409 `already_running`, and then restarts the same volume with `RUSTFS_HEAL_TASK_TIMEOUT_SECS=60` to verify the timed-out receipt survives restart while a fresh non-`forceStart` heal finishes cleanly. Run `python3 -B -m unittest test_heal_timeout_followup.py` to check the SigV4 query signing, response verifiers, and journal checks without a RustFS binary.
+
+## Scanner prefix usage cache invalidation
+
+Run `python3 scripts/scanner_prefix_usage_invalidation.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ (stdlib only). The `scanner.prefix-usage-invalidation` case starts a four-disk scanner-enabled instance, warms the 30-second prefix usage cache on `GET /rustfs/admin/v3/usage/{bucket}?prefix=alpha/`, mutates `alpha/` with PUT and DELETE, waits on `/rustfs/admin/v3/datausageinfo` for each certified scanner cycle without touching the prefix cache, checks that concurrent readers converge well within the 30-second cache TTL without regressing to stale cached values, and verifies unrelated sibling prefixes stay exact. Run `python3 -B -m unittest test_scanner_prefix_usage_invalidation.py` to check the response and monotonicity verifiers without a RustFS binary.
+
 ## Strict SSE contract cases
 
 `ENC-201` to `ENC-210` in `rustfs-s3-compat-test.sh` and `KMS-601` to `KMS-609` in `rustfs-kms-test.sh` state what a client must observe from server-side encryption, exactly: a response carries the SSE headers of its scheme and no other SSE header, a refusal has the expected HTTP status and S3 error code, and a HEAD after a refused write answers 404. The older `S3C-90x`, `ENC-1xx` and `KMS-3xx` cases mostly accept a successful command with matching bytes and match a refusal against a loose pattern; they stay as they are.
