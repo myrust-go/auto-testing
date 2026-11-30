@@ -948,6 +948,22 @@ class ReleaseGateSoakTests(unittest.TestCase):
         rc_miss = pbg.main(["--baseline-dir", str(base_dir), "--candidate-dir", str(cand_missing)])
         self.assertEqual(rc_miss, 1)
 
+        # F: 17-column mixed summary.tsv schema (#178) parses mixed GET/PUT P50/P99 even without raw .txt
+        dir_17col = self.root / "perf-17col"
+        _write_warp_fixture_dir(dir_17col)
+        (dir_17col / "mixed_1MiB.txt").unlink()
+        lines_17 = (dir_17col / "summary.tsv").read_text(encoding="utf-8").splitlines()
+        lines_17[0] += "\tmixed_get_p50\tmixed_get_p90\tmixed_get_p99\tmixed_put_p50\tmixed_put_p90\tmixed_put_p99"
+        for idx, row in enumerate(lines_17[1:], start=1):
+            if row.startswith("mixed\t"):
+                lines_17[idx] = "mixed\t1MiB\t520.00 MiB/s\t520.0\t8.20ms\t9.40ms\t\t\t\t\t\t7.50ms\t12.00ms\t17.50ms\t8.10ms\t13.20ms\t19.25ms"
+            else:
+                lines_17[idx] = row + "\t\t\t\t\t\t"
+        (dir_17col / "summary.tsv").write_text("\n".join(lines_17) + "\n", encoding="utf-8")
+        parsed_17 = pbg.load_perf_directory(dir_17col)
+        self.assertAlmostEqual(parsed_17["metrics"][("mixed", "1MiB")]["p50_ms"], 8.10)
+        self.assertAlmostEqual(parsed_17["metrics"][("mixed", "1MiB")]["p99_ms"], 19.25)
+
     def test_09_turnkey_launcher_smoke_and_status(self) -> None:
         # Prepare fake local storage dir + mock local process probe via --data-glob
         fake_disk = self.root / "fake-rustfs-disk0"
@@ -1008,10 +1024,19 @@ class ReleaseGateSoakTests(unittest.TestCase):
         self.assertIn("Perf Gate      : FAIL", status_res.stdout)
 
         # Also verify detached --mode nohup full PASS pipeline (perf gate + soak + unified summary)
+        dummy_proc = subprocess.Popen(["sleep", "60"])
+        def _cleanup_dummy() -> None:
+            dummy_proc.terminate()
+            try:
+                dummy_proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                dummy_proc.kill()
+        self.addCleanup(_cleanup_dummy)
+
         shim_bin = self.root / "shim-bin"
         shim_bin.mkdir(parents=True, exist_ok=True)
         pgrep_shim = shim_bin / "pgrep"
-        pgrep_shim.write_text(f"#!/usr/bin/env bash\necho {os.getpid()}\n", encoding="utf-8")
+        pgrep_shim.write_text(f"#!/usr/bin/env bash\necho {dummy_proc.pid}\n", encoding="utf-8")
         pgrep_shim.chmod(0o755)
 
         nohup_out = self.root / "launcher-nohup-pass"

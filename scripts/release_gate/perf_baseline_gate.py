@@ -173,13 +173,30 @@ def load_perf_directory(
         sec = "Total" if method == "mixed" else method.upper()
         raw_lat = _extract_raw_round_latencies(round_txt, sec)
 
-        if method == "mixed" and len(cols) == 6:
-            # Native rustfs_performance_testing.sh 6-column mixed row:
-            # mixed, size, total_tp, total_objs, mixed_get_avg, mixed_put_avg
-            get_avg_ms = parse_duration_ms(cols[4])
-            put_avg_ms = parse_duration_ms(cols[5])
-            p50_ms = raw_lat["p50_ms"]
-            p99_ms = raw_lat["p99_ms"]
+        if method == "mixed":
+            # Native rustfs_performance_testing.sh mixed row:
+            # - Legacy 6-column: mixed, size, total_tp, total_objs, mixed_get_avg, mixed_put_avg
+            # - Current 17-column (#178): cols[4..5] = get/put avg, cols[11..13] = get p50/p90/p99, cols[14..16] = put p50/p90/p99
+            def _mcol(name: str, fallback_idx: int) -> str:
+                idx = col_idx.get(name, fallback_idx)
+                return cols[idx].strip() if idx < len(cols) else ""
+
+            get_avg_ms = parse_duration_ms(cols[4]) if len(cols) > 4 else None
+            put_avg_ms = parse_duration_ms(cols[5]) if len(cols) > 5 else None
+            tsv_p50_candidates = [
+                v for v in (
+                    parse_duration_ms(_mcol("mixed_get_p50", 11)),
+                    parse_duration_ms(_mcol("mixed_put_p50", 14)),
+                ) if v is not None
+            ]
+            tsv_p99_candidates = [
+                v for v in (
+                    parse_duration_ms(_mcol("mixed_get_p99", 13)),
+                    parse_duration_ms(_mcol("mixed_put_p99", 16)),
+                ) if v is not None
+            ]
+            p50_ms = raw_lat["p50_ms"] if raw_lat["p50_ms"] is not None else (max(tsv_p50_candidates) if tsv_p50_candidates else None)
+            p99_ms = raw_lat["p99_ms"] if raw_lat["p99_ms"] is not None else (max(tsv_p99_candidates) if tsv_p99_candidates else None)
             worst_ms = raw_lat["worst_ms"]
             avg_ms = (
                 max(v for v in (get_avg_ms, put_avg_ms) if v is not None)
