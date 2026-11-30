@@ -1,0 +1,137 @@
+name: RustFS PR Smoke Gate
+
+on:
+  pull_request:
+    paths:
+      - validation-cases.json
+      - validation-migration-review.json
+      - .github/scheduled-validations.json
+      - .github/workflows/rustfs-pr-smoke.yml
+      - .github/workflows/rustfs-scanner-*.yml
+      - .github/workflows/rustfs-functional-chain.yml
+      - scripts/run_validation_case.sh
+      - scripts/validation_scanner_all_in_one/**
+      - scripts/perf_gate/**
+      - rustfs-scanner-all-in-one-test.sh
+      - rustfs-scanner-perf-gate.sh
+      - test_validation_scanner_all_in_one.py
+      - test_perf_gate.py
+  workflow_dispatch:
+    inputs:
+      smoke_image:
+        description: Optional RustFS Docker image for live single-node 4-disk smoke execution
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  unit-and-governance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify catalog, migration governance lock, and CI registry
+        run: |
+          set -euo pipefail
+          python3 -B scripts/validation_catalog.py check --catalog validation-cases.json
+          python3 -B scripts/validation_migration_review.py --require-complete
+          python3 -B scripts/validation_registry.py check
+
+      - name: Verify shell syntax
+        run: |
+          set -euo pipefail
+          bash -n scripts/run_validation_case.sh \
+            rustfs-scanner-all-in-one-test.sh \
+            scripts/validation_scanner_all_in_one/run_case.sh \
+            rustfs-scanner-perf-gate.sh \
+            scripts/perf_gate/run_case.sh
+
+      - name: Run scanner all-in-one, perf gate, and core unit tests
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest -v \
+            test_validation_scanner_all_in_one.py \
+            test_perf_gate.py \
+            test_validation_migration.py \
+            test_validation_ilm.py \
+            test_validation_replication.py \
+            test_rustfs_performance_testing.py
+          (cd scripts && python3 -B -m unittest -v test_functional_dispatch.py test_prepare_functional_package.py)
+
+      - name: Verify smoke topology and performance gate dry-run contracts
+        run: |
+          set -euo pipefail
+          ./rustfs-scanner-all-in-one-test.sh \
+            --validation-case scanner.all-in-one.steady-convergence \
+            --profile smoke \
+            --dry-run
+          ./rustfs-scanner-perf-gate.sh \
+            --validation-case perf.scanner-impact-abba \
+            --profile smoke \
+            --dry-run
+
+  local-smoke-profile:
+    needs: [unit-and-governance]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.smoke_image != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Run lightweight single-node 4-disk smoke profile
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+          RUSTFS_ACCESS_KEY: rustfsadmin
+          RUSTFS_SECRET_KEY: rustfsadmin
+        run: |
+          set -euo pipefail
+          SMOKE_ROOT="${RUNNER_TEMP}/rustfs-pr-smoke"
+          mkdir -p "${SMOKE_ROOT}/site-a" "${SMOKE_ROOT}/site-b" "${SMOKE_ROOT}/tier"
+          for d in 1 2 3 4; do mkdir -p "${SMOKE_ROOT}/site-a/disk${d}"; done
+          for d in 1 2; do mkdir -p "${SMOKE_ROOT}/site-b/disk${d}"; done
+          mkdir -p "${SMOKE_ROOT}/tier/disk1"
+          trap 'docker rm -f rustfs-smoke-site-a rustfs-smoke-site-b rustfs-smoke-tier >/dev/null 2>&1 || true' EXIT
+          docker run -d --name rustfs-smoke-site-a -p 9000:9000 \
+            -v "${SMOKE_ROOT}/site-a:/data" \
+            -e RUSTFS_ACCESS_KEY=rustfsadmin -e RUSTFS_SECRET_KEY=rustfsadmin \
+            -e RUSTFS_SCANNER_ENABLED=true -e RUSTFS_SCANNER_CYCLE=5 \
+            -e RUSTFS_SCANNER_BITROT_CYCLE_SECS=0 -e RUSTFS_ILM_DEBUG_DAY_SECS=10 \
+            -e RUSTFS_HEAL_ENABLED=true -e RUSTFS_HEAL_AUTO_HEAL_ENABLE=true -e RUSTFS_HEAL_MRF_ENABLE=true \
+            -e RUSTFS_SHARD_INTEGRITY_WRITE=true -e RUSTFS_SHARD_INTEGRITY_FLEET_CONFIRMED=true \
+            "${RUSTFS_SMOKE_IMAGE}" /data/disk{1..4}
+          docker run -d --name rustfs-smoke-site-b -p 19000:9000 \
+            -v "${SMOKE_ROOT}/site-b:/data" \
+            -e RUSTFS_ACCESS_KEY=rustfsadmin -e RUSTFS_SECRET_KEY=rustfsadmin \
+            "${RUSTFS_SMOKE_IMAGE}" /data/disk{1..2}
+          docker run -d --name rustfs-smoke-tier -p 19001:9000 \
+            -v "${SMOKE_ROOT}/tier:/data" \
+            -e RUSTFS_ACCESS_KEY=rustfsadmin -e RUSTFS_SECRET_KEY=rustfsadmin \
+            "${RUSTFS_SMOKE_IMAGE}" /data/disk1
+          sleep 5
+          CANDIDATE_JSON="${SMOKE_ROOT}/candidate-manifest.json"
+          printf '{"package_url":"docker://%s","package_sha256":"%064d","source_sha":"%s","binary_sha256":"%064d"}\n' \
+            "${RUSTFS_SMOKE_IMAGE}" 0 "${GITHUB_SHA}" 0 > "${CANDIDATE_JSON}"
+          ./rustfs-scanner-all-in-one-test.sh \
+            --validation-case scanner.all-in-one.steady-convergence \
+            --profile smoke \
+            --candidate-manifest "${CANDIDATE_JSON}" \
+            --testing-commit "$(git rev-parse HEAD)" \
+            --validation-artifacts-dir "${SMOKE_ROOT}/artifacts" \
+            --rc-bin "$(command -v true)" \
+            -y
