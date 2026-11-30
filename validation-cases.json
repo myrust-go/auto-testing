@@ -1260,7 +1260,7 @@
             "s3-api"
           ],
           "assertions": [
-            "Cover 0-byte and 1-byte objects, page/inline/EC block boundaries ±1, and large objects",
+            "Cover 0-byte and 1-byte objects, page/inline/EC block boundaries \u00b11, and large objects",
             "Inject only after each actual storage form is confirmed; length, SHA-256, ETag, HEAD/LIST, and boundary Range are correct, with no assumed threshold."
           ],
           "probes": {
@@ -4149,6 +4149,88 @@
   ],
   "local_modules": [
     {
+      "id": "pool-hot-reload-regressions",
+      "origin": "auto-testing",
+      "target_environments": [
+        "multi-pool-cluster"
+      ],
+      "required_capabilities": [
+        "multi-pool",
+        "admin-api"
+      ],
+      "cases": [
+        {
+          "id": "pool.hot-reload-expand",
+          "source_status": "implemented",
+          "priority": "P0",
+          "channels": [
+            "admin-api",
+            "s3-api"
+          ],
+          "assertions": [
+            "Cluster enters expand maintenance mode with active configuration locked in memory while S3 reads and writes continue uninterrupted.",
+            "Config check and preflight APIs validate the expanded pool geometry, erasure stripes, disk formats, and peer readiness before reload.",
+            "Exiting maintenance mode with apply=true hot-reloads the expanded topology without restarting the process (PID preserved, generation incremented, pool count expanded) and preserves all existing objects."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs_pool_expand.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "pool.hot-reload-decommission",
+          "source_status": "implemented",
+          "priority": "P0",
+          "channels": [
+            "admin-api",
+            "s3-api"
+          ],
+          "assertions": [
+            "After pool decommission completes, entering decommission maintenance mode locks active configuration in memory without interrupting traffic.",
+            "Config check and preflight APIs confirm the drained pool can be safely removed and surviving erasure sets hold quorum.",
+            "Exiting maintenance mode with apply=true hot-reloads the surviving pool topology without restarting the process (PID preserved, retired pool removed, migrated objects checksum-correct)."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs_pool_expand.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "pool.hot-reload-negative-guards",
+          "source_status": "implemented",
+          "priority": "P1",
+          "channels": [
+            "admin-api",
+            "s3-api"
+          ],
+          "assertions": [
+            "Config check and preflight reject malformed volume specs, duplicate endpoints, and attempts to remove an active un-decommissioned pool.",
+            "Rebalance start is rejected while pool maintenance mode is active, and reload fails closed on failed preflight without altering live pools.",
+            "Exiting maintenance mode with apply=false unlocks the cluster cleanly while keeping the locked topology and all objects untouched."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs_pool_expand.sh"
+            ],
+            "case_ids": []
+          }
+        }
+      ]
+    },
+    {
       "id": "ilm-regressions",
       "origin": "auto-testing",
       "target_environments": [
@@ -4165,7 +4247,10 @@
           "id": "ilm.worm-expiration",
           "source_status": "procedure-ready",
           "priority": "P0",
-          "channels": ["s3-api", "rc"],
+          "channels": [
+            "s3-api",
+            "rc"
+          ],
           "assertions": [
             "Current and historical versions under legal hold retain their exact identities and original data while matching unlocked controls expire and the scanner completes new cycles.",
             "After the holds are released, current expiration creates one latest delete marker and historical expiration removes only the previously held historical version."
@@ -4174,15 +4259,23 @@
             "executionMode": "configured-endpoint"
           },
           "reuse_candidates": {
-            "suites": ["rustfs-storage-test.sh", "rustfs-s3-compat-test.sh"],
-            "case_ids": ["S3C-605"]
+            "suites": [
+              "rustfs-storage-test.sh",
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-605"
+            ]
           }
         },
         {
           "id": "ilm.immediate-transition-and-restore",
           "source_status": "procedure-ready",
           "priority": "P1",
-          "channels": ["s3-api", "rc"],
+          "channels": [
+            "s3-api",
+            "rc"
+          ],
           "assertions": [
             "After restarting the empty source with the scanner disabled and a zero-day rule persisted, a matching PUT reaches the dedicated remote tier without a manual transition job.",
             "RestoreObject completes for the transitioned object and the restored bytes match the original upload."
@@ -4191,8 +4284,13 @@
             "executionMode": "configured-endpoint"
           },
           "reuse_candidates": {
-            "suites": ["rustfs-storage-test.sh", "rustfs-tier-test.sh"],
-            "case_ids": ["TIER-107"]
+            "suites": [
+              "rustfs-storage-test.sh",
+              "rustfs-tier-test.sh"
+            ],
+            "case_ids": [
+              "TIER-107"
+            ]
           }
         }
       ]
@@ -8821,7 +8919,8 @@
           ],
           "assertions": [
             "EVT-106 executes the existing isolated procedure from rustfs-tier-test.sh.",
-            "The procedure retains its original response assertions, cleanup handling, and failure evidence."
+            "An unreadable webhook queue file stays queued while other events are delivered.",
+            "Restoring file permissions lets the original event replay without a service restart or another write."
           ],
           "probes": {
             "sourceCase": "EVT-106",

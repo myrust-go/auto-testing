@@ -55,6 +55,8 @@ class VersionedS3:
             try:
                 if not self.bulk_entered.wait(2):
                     raise S3Error("FixtureDeleteNotStarted", 500)
+                if self.mutation == "overlap-503":
+                    raise S3Error("ServiceUnavailable")
             finally:
                 with self.lock:
                     self.load_active -= 1
@@ -152,12 +154,14 @@ class VersionedS3:
                 self.cleanup_failures += 1
             response = {"Deleted": [], "Errors": [], "ResponseMetadata": {
                 "HTTPStatusCode": 200, "RequestId": "bulk-request", "RetryAttempts": 0}}
+            marker_versions = {}
             for index, obj in enumerate(objects):
                 key = obj["Key"]
                 if failed and (explicit or index == 0):
                     code = "AccessDenied" if self.mutation == "cleanup-blocked" else "ServiceUnavailable"
                     response["Errors"].append({**obj, "Code": code})
                     continue
+                acknowledged = dict(obj)
                 if explicit:
                     self.versions[key] = [row for row in self.versions.get(key, []) if row[0] != obj["VersionId"]]
                 elif self.mutation in ("residue", "hidden-residue") and index == 0:
@@ -165,8 +169,16 @@ class VersionedS3:
                 elif self.status == "off" or self.mutation == "lost-history":
                     self.versions[key] = []
                 else:
-                    self.append(key, b"", marker=True)
-                response["Deleted"].append(dict(obj))
+                    if key in marker_versions and self.mutation == "phantom-marker-ids" and self.status == "on":
+                        marker_version = f"uncommitted-{index}"
+                    elif key in marker_versions and self.mutation == "coalesced-marker-ids":
+                        marker_version = marker_versions[key]
+                    else:
+                        marker_version = self.append(key, b"", marker=True)
+                    marker_versions.setdefault(key, marker_version)
+                    if self.mutation != "missing-marker-fields":
+                        acknowledged.update(DeleteMarker=True, DeleteMarkerVersionId=marker_version)
+                response["Deleted"].append(acknowledged)
             if not explicit and self.mutation in ("missing-ack", "incomplete-object-error"):
                 response["Deleted"].pop()
             return response
@@ -220,6 +232,57 @@ class BulkDeleteTests(unittest.TestCase):
                         batches = [row for operation, row in fake.calls if operation == "delete"]
                         self.assertEqual(Counter(row["Key"] for row in batches[0])["target/0000"], 16)
                         self.assertEqual(result["requested_entries"], 20)
+
+    def test_duplicate_cases_reject_all_phantom_marker_receipts_after_a_successful_delete(self):
+        for case_id in ("S3C-214", "S3C-1307"):
+            with self.subTest(case_id=case_id):
+                result, _, _ = self.run_probe(case_id, "on", "phantom-marker-ids")
+                self.assertEqual(result["verdict"], "FAIL", result)
+                self.assertEqual(result["error_code"], "UnlistedDeleteMarkerVersion")
+                self.assertEqual(result["delete_error_entries"], 0)
+                self.assertEqual(result["cleanup"], "PASS")
+                for view in result["duplicate_marker_views"]:
+                    self.assertEqual(view["receipt_count"], 16)
+                    self.assertEqual(len(view["listed_marker_ids"]), 1)
+                    self.assertEqual(len(view["unlisted_marker_ids"]), 15)
+
+    def test_duplicate_receipts_may_share_one_committed_marker_but_must_include_metadata(self):
+        result, _, _ = self.run_probe("S3C-214", "on", "coalesced-marker-ids")
+        self.assertEqual(result["verdict"], "PASS", result)
+        for view in result["duplicate_marker_views"]:
+            self.assertEqual(view["receipt_count"], 16)
+            self.assertEqual(view["reported_marker_ids"], view["listed_marker_ids"])
+            self.assertEqual(len(view["listed_marker_ids"]), 1)
+        missing, _, _ = self.run_probe("S3C-214", "on", "missing-marker-fields")
+        self.assertEqual(missing["verdict"], "FAIL", missing)
+        self.assertEqual(missing["error_code"], "InvalidDeleteMarkerReceipt")
+
+    def test_duplicate_marker_lookup_requires_the_exact_key_and_marker_type(self):
+        key = "target/hot"
+        session = Mock()
+        session.call.return_value = {
+            "IsTruncated": False,
+            "Versions": [{"Key": key, "VersionId": "receipt"}],
+            "DeleteMarkers": [{"Key": key + "-sibling", "VersionId": "receipt"}],
+        }
+        receipts = [{"Key": key, "DeleteMarker": True, "DeleteMarkerVersionId": "receipt"}]
+        view = probe.duplicate_marker_view(session, "bucket", key, receipts, "on")
+        self.assertEqual(view["outcome"], "missing")
+        self.assertEqual(view["unlisted_marker_ids"], ["receipt"])
+
+    def test_concurrent_suspended_put_can_replace_the_null_marker_but_not_remove_the_null_slot(self):
+        key = "target/hot"
+        session = Mock()
+        session.call.return_value = {"IsTruncated": False, "Versions": [{"Key": key, "VersionId": "null"}]}
+        receipts = [{"Key": key, "DeleteMarker": True, "DeleteMarkerVersionId": "null"}] * 16
+        view = probe.duplicate_marker_view(session, "bucket", key, receipts, "suspended")
+        self.assertEqual(view["outcome"], "missing")
+        view = probe.duplicate_marker_view(session, "bucket", key, receipts, "suspended", allow_null_replacement=True)
+        self.assertEqual(view["outcome"], "null_data_after_overlap")
+        self.assertEqual(view["unlisted_marker_ids"], ["null"])
+        session.call.return_value = {"IsTruncated": False, "Versions": [{"Key": key, "VersionId": "history"}]}
+        view = probe.duplicate_marker_view(session, "bucket", key, receipts, "suspended", allow_null_replacement=True)
+        self.assertEqual(view["outcome"], "missing")
 
     def test_http200_object_error_is_a_failure_even_when_cleanup_succeeds(self):
         result, fake, _ = self.run_probe(mutation="object-error")
@@ -307,6 +370,22 @@ class BulkDeleteTests(unittest.TestCase):
                 self.assertEqual(result["load_overlap"]["successful_requests"], 0)
                 self.assertTrue(all(row["post_warmup_requests"] == 1 for row in result["load"]))
                 self.assertEqual(result["cleanup"], "PASS")
+
+    def test_failed_overlapping_requests_are_counted_and_fail_the_case(self):
+        result, _, events = self.run_probe(case_id="S3C-1307", mode="on", mutation="overlap-503")
+        self.assertEqual(result["primary_verdict"], "FAIL")
+        self.assertEqual(result["verdict"], "FAIL")
+        self.assertEqual(result["error_code"], "AllOverlappingLoadRequestsFailed")
+        overlap = result["load_overlap"]
+        failed_overlaps = [row for row in events if row.get("kind") == "load_overlap" and not row["success"]]
+        self.assertGreater(len(failed_overlaps), 0)
+        self.assertEqual(overlap["overlapping_requests"], len(failed_overlaps))
+        self.assertEqual(overlap["successful_requests"], 0)
+        self.assertGreaterEqual(result["http_503_by_phase"].get("load", 0), len(failed_overlaps))
+        self.assertIn({"phase": "load", "error_code": "LoadRequestFailed"}, result["failures"])
+        self.assertEqual(result["delete_observation"]["logical_outcome"], "acknowledged")
+        self.assertEqual(result["recovery"], "PASS")
+        self.assertEqual(result["cleanup"], "PASS")
 
     def test_recorded_overlap_uses_intersection_not_total_request_duration(self):
         for started, finished, expected in ((1, 4, 2), (3, 6, 2), (0, 1, 0), (5, 7, 0)):
@@ -468,6 +547,7 @@ class BulkDeleteTests(unittest.TestCase):
         self.assertEqual(result["cleanup"], "FAIL")
         self.assertEqual(result["verdict"], "FAIL")
         self.assertFalse(fake.deleted_bucket)
+        self.assertEqual(result["cleanup_error_code"], "CleanupDeleteFailed")
 
     def test_interrupt_saves_primary_failure_and_runs_cleanup(self):
         result, fake, _ = self.run_probe(mutation="interrupt")
@@ -566,6 +646,73 @@ class BulkDeleteTests(unittest.TestCase):
         self.assertEqual(runner.call_args.kwargs["key_shape"], "long-deep")
         self.assertEqual(runner.call_args.kwargs["key_bytes"], 512)
         self.assertEqual(runner.call_args.kwargs["observation_budget"], 90)
+
+    def test_cli_s3c1307_runs_each_explicit_size_and_records_observed_counts(self):
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        directory = self.root / "write-sizes"
+        fixtures = []
+        run_case = probe.run_case
+
+        def run_with_fixture(*args, **kwargs):
+            fake = VersionedS3()
+            fixtures.append(fake)
+            return run_case(*args, **kwargs, factory=lambda _: fake)
+
+        with patch.object(probe, "credentials"), patch.object(probe, "run_case", side_effect=run_with_fixture), \
+                patch("sys.stdout", new_callable=io.StringIO):
+            code = probe.main(["--endpoint", "http://node1.invalid", "--endpoint", "http://node2.invalid",
+                               "--case", "S3C-1307", "--mode", "on", "--batch-sizes", "32,7",
+                               "--workers", "2", "--result-dir", str(directory)])
+        self.assertEqual(code, 0)
+        summary = json.loads((directory / "summary.json").read_text())
+        self.assertEqual(summary["requested_batch_sizes"], [32, 7])
+        self.assertEqual([row["batch_size"] for row in summary["planned_cases"]], [32, 7])
+        self.assertEqual(len(summary["results"]), 2)
+        self.assertEqual(len(fixtures), 2)
+        for count, row, fake in zip([32, 7], summary["results"], fixtures):
+            self.assertTrue((directory / f"S3C-1307-on-{count}" / "result.json").exists())
+            self.assertEqual(row["batch_size"], count)
+            self.assertEqual(row["distinct_keys"], count)
+            self.assertEqual([view["visible"] for view in row["seed_inventory"]["views"]], [count, count])
+            first_delete = next(batch for operation, batch in fake.calls if operation == "delete")
+            keys = Counter(item["Key"] for item in first_delete)
+            self.assertEqual(len(keys), count)
+            self.assertEqual(keys["target/0000"], 16)
+            self.assertEqual(row["requested_entries"], len(first_delete))
+            self.assertEqual(len(first_delete), count + 15)
+
+    def test_cli_keeps_defaults_and_fixed_counts_in_multi_group_runs(self):
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        for name, selection, requested, expected in [
+            ("defaults", ["--case", "S3C-1307"], None, [("S3C-1307", 128)]),
+            ("mixed", ["--batch-sizes", "32,1000"], [32, 1000],
+             [("S3C-213", 32), ("S3C-213", 1000), ("S3C-214", 32), ("S3C-1306", 1000), ("S3C-1307", 128)]),
+        ]:
+            with self.subTest(selection=selection):
+                directory = self.root / name
+                with patch.object(probe, "credentials"), patch.object(probe, "run_case", return_value={
+                        "verdict": "PASS", "cleanup": "PASS"}) as runner, \
+                        patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    code = probe.main(["--endpoint", "http://node.invalid", "--mode", "on",
+                                       "--result-dir", str(directory), *selection])
+                self.assertEqual(code, 0)
+                self.assertEqual([(call.args[0], call.args[2]) for call in runner.call_args_list], expected)
+                summary = json.loads((directory / "summary.json").read_text())
+                self.assertEqual(summary["requested_batch_sizes"], requested)
+                self.assertEqual([(row["case_id"], row["batch_size"]) for row in summary["planned_cases"]], expected)
+                self.assertEqual("S3C-1307 (128)" in stderr.getvalue(), bool(requested))
+
+    def test_cli_rejects_s3c1307_sizes_that_cannot_fit_one_delete_request(self):
+        directory = self.root / "too-many-entries"
+        with patch.object(probe, "run_case") as runner, patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            with self.assertRaises(SystemExit) as error:
+                probe.main(["--endpoint", "http://node.invalid", "--result-dir", str(directory),
+                            "--case", "S3C-1307", "--batch-sizes", "32,986"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("at most 985 distinct keys", stderr.getvalue())
+        runner.assert_not_called()
+        self.assertFalse(directory.exists())
+        self.assertEqual(probe.plan(["S3C-1307"], [985], ["on"]), [("S3C-1307", "on", 985)])
 
     def test_invalid_options_do_not_create_artifacts_or_contact_a_server(self):
         invalid = [["--endpoint", "http://user:secret@node.invalid"],

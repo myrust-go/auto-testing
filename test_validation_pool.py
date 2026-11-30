@@ -25,8 +25,16 @@ class PoolContractTest(unittest.TestCase):
         self.assertNotIn('--arg output0 "${output0}"', script)
 
     def test_catalog_drives_case_selection(self) -> None:
-        self.assertEqual(13, len(POOL_CASE_IDS))
+        self.assertEqual(16, len(POOL_CASE_IDS))
         self.assertEqual(("pool.status",), pool_harness_scored_cases(["pool.status"]))
+        self.assertEqual(
+            ("pool.hot-reload-expand", "pool.hot-reload-decommission", "pool.hot-reload-negative-guards"),
+            pool_harness_scored_cases([
+                "pool.hot-reload-expand",
+                "pool.hot-reload-decommission",
+                "pool.hot-reload-negative-guards",
+            ]),
+        )
         with self.assertRaises(ValueError):
             pool_harness_scored_cases(["pool.missing"])
 
@@ -108,6 +116,89 @@ class RebalanceWindowTests(unittest.TestCase):
         ]}
         with self.assertRaisesRegex(RuntimeError, "ENVIRONMENT-CAPACITY"):
             PoolHarness.rebalance_fixture_size(harness, "case")
+
+
+class HotReloadPoolCaseTests(unittest.TestCase):
+    def make_harness(self) -> PoolHarness:
+        harness = PoolHarness.__new__(PoolHarness)
+        harness.args = SimpleNamespace(
+            endpoint="http://test.invalid",
+            access_key="root-key",
+            secret_key="root-secret",
+            region="us-east-1",
+            fixture_bytes=1024,
+        )
+        harness.secrets = {"root-key", "root-secret"}
+        harness.client = Mock()
+        harness.save_json = Mock()
+        harness.create_bucket = Mock()
+        harness.bucket_name = Mock(return_value="hot-reload-bucket")
+        harness.seed_fixture = Mock(return_value=[("obj-1", "sha-1")])
+        harness.seed_and_expand = Mock(return_value=("hot-reload-bucket", [("obj-1", "sha-1")]))
+        harness.assert_inventory = Mock()
+        harness.start_decommission = Mock()
+        harness.wait_decommission = Mock()
+        return harness
+
+    def test_hot_reload_expand_asserts_pid_preservation_and_generation_advance(self) -> None:
+        harness = self.make_harness()
+        harness.admin_json = Mock(return_value={"processPid": 4242, "topologyGeneration": 1})
+        harness.admin_post_json = Mock(side_effect=[
+            (200, {"active": True, "configLocked": True}),
+            (200, {"valid": True, "canExitMaintenance": True}),
+            (200, {"ready": True, "readyForHotReload": True}),
+            (200, {"reloaded": True, "zeroDowntime": True, "processPid": 4242, "newGeneration": 2, "previousPoolCount": 1, "newPoolCount": 2}),
+        ])
+        harness.case_hot_reload_expand("pool.hot-reload-expand")
+        self.assertEqual(harness.assert_inventory.call_count, 2)
+
+        # PID change must fail the zero-downtime contract.
+        harness.admin_post_json = Mock(side_effect=[
+            (200, {"active": True, "configLocked": True}),
+            (200, {"valid": True, "canExitMaintenance": True}),
+            (200, {"ready": True, "readyForHotReload": True}),
+            (200, {"reloaded": True, "zeroDowntime": True, "processPid": 9999, "newGeneration": 2, "previousPoolCount": 1, "newPoolCount": 2}),
+        ])
+        with self.assertRaisesRegex(AssertionError, "changed process PID"):
+            harness.case_hot_reload_expand("pool.hot-reload-expand")
+
+    def test_hot_reload_decommission_and_negative_guards_contracts(self) -> None:
+        harness = self.make_harness()
+        harness.admin_json = Mock(return_value={
+            "processPid": 4242,
+            "topologyGeneration": 2,
+            "activeVolumes": [
+                "https://node{1...4}:9000/data/rustfs{1...4}",
+                "https://node{5...8}:9000/data/rustfs{1...8}",
+            ],
+        })
+        harness.admin_post_json = Mock(side_effect=[
+            (200, {"active": True, "configLocked": True}),
+            (200, {"valid": True, "canExitMaintenance": True}),
+            (200, {"ready": True, "readyForHotReload": True}),
+            (200, {"reloaded": True, "zeroDowntime": True, "processPid": 4242, "newGeneration": 3, "previousPoolCount": 2, "newPoolCount": 1}),
+        ])
+        harness.case_hot_reload_decommission("pool.hot-reload-decommission")
+        self.assertEqual(harness.assert_inventory.call_count, 1)
+
+        harness2 = self.make_harness()
+        harness2.admin_json = Mock(return_value={
+            "processPid": 4242,
+            "topologyGeneration": 2,
+            "activeVolumes": [
+                "https://node{1...4}:9000/data/rustfs{1...4}",
+                "https://node{5...8}:9000/data/rustfs{1...8}",
+            ],
+        })
+        harness2.admin_post_json = Mock(side_effect=[
+            (200, {"active": True, "configLocked": True}),
+            (200, {"valid": False, "canExitMaintenance": False}),
+            (200, {"valid": False, "canExitMaintenance": False}),
+            (409, {"error": "maintenance active"}),
+            (200, {"reloaded": False, "aborted": True, "newGeneration": 2}),
+        ])
+        harness2.case_hot_reload_negative_guards("pool.hot-reload-negative-guards")
+        self.assertEqual(harness2.assert_inventory.call_count, 1)
 
 
 if __name__ == "__main__":

@@ -101,6 +101,7 @@ broken-pipe errors fail the pool test even if the storage threshold was reached.
 | `warp_duration`     | `10m`         | warp write duration                      |
 | `warp_concurrent`   | `32`          | concurrent warp operations               |
 | `run_decommission`  | `true`        | Run decommission (3-pool mode only)      |
+| `hot_reload`        | `false`       | Use zero-downtime pool maintenance & live hot-reload (`--hot-reload`) instead of cold restarts |
 | `cleanup_before`    | `true`        | Reset nodes before the test              |
 | `cleanup_after`     | `true`        | Reset nodes after the test               |
 
@@ -123,11 +124,34 @@ broken-pipe errors fail the pool test even if the storage threshold was reached.
   --admin-endpoint http://rustfs-node1:9000 \
   --warp-endpoint http://rustfs-node1:9000
 
+# Zero-downtime live hot-reload expansion & decommission (preserves MainPID)
+./rustfs_pool_expand.sh --all --hot-reload --finalize-decommission --with-warp -y \
+  --package-url https://dl.rustfs.com/artifacts/rustfs/packages/nightly/rustfs-nightly-latest.deb \
+  --admin-endpoint http://rustfs-node1:9000 \
+  --warp-endpoint http://rustfs-node1:9000
+
 # Preflight / reset / single step
 ./rustfs_pool_expand.sh --preflight --version 1.0.0-rc.3
 ./rustfs_pool_expand.sh --reset -y
 ./rustfs_pool_expand.sh --step 9 --finalize-decommission -y
 ```
+
+## Zero-downtime `--hot-reload` mode & canonical validation cases
+
+When `--hot-reload` is passed (or `hot_reload=true` in the workflow dispatch),
+`rustfs_pool_expand.sh` drives the 4-phase Nginx-style live pool topology reload
+workflow (`maintenance/enter` → stage updated `/etc/default/rustfs` and start
+standby joining nodes without stopping existing nodes → `pools/config/check` →
+`pools/preflight` → `maintenance/exit` with `apply=true`) and asserts that
+existing/surviving nodes preserve their original `MainPID` across every
+expansion and decommission removal.
+
+In addition, `validation-cases.json` and `scripts/validation_pool/pool_behavior.py`
+register three canonical regression cases under local module `pool-hot-reload-regressions`:
+
+- `pool.hot-reload-expand`: 4-phase zero-downtime pool expansion with PID preservation and post-expansion read/write verification.
+- `pool.hot-reload-decommission`: Decommission maintenance mode, undrained-removal guard, full drain, zero-downtime removal, and post-retire SHA-256 verification.
+- `pool.hot-reload-negative-guards`: Rebalance `409 Conflict` guard during maintenance, malformed `volumesSpec` rejection, clean abort (`apply=false`), and undrained removal rejection.
 
 ## Known issues and caveats
 

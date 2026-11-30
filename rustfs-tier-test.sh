@@ -290,6 +290,7 @@ RECEIVER_PORT="${RUSTFS_RECEIVER_PORT:-18080}"
 NOTIFY_ENDPOINT="http://${HEAL_IP}:${RECEIVER_PORT}/hook"
 AUDIT_ENDPOINT="http://${HEAL_IP}:${RECEIVER_PORT}/audit"
 NOTIFY_TOKEN="notify-token"
+NOTIFY_WEBHOOK_QUEUE_DIR="/var/lib/rustfs/notify-webhook"
 AUDIT_TOKEN="audit-token"
 MQTT_PORT="${RUSTFS_MQTT_PORT:-1883}"
 MQTT_MODE="${RUSTFS_TIER_MQTT_MODE:-auto}"
@@ -720,7 +721,7 @@ RUSTFS_VOLUMES="${volumes}"
 RUSTFS_NOTIFY_WEBHOOK_ENABLE_PRIMARY=true
 RUSTFS_NOTIFY_WEBHOOK_ENDPOINT_PRIMARY=${NOTIFY_ENDPOINT}
 RUSTFS_NOTIFY_WEBHOOK_AUTH_TOKEN_PRIMARY=${NOTIFY_TOKEN}
-RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR_PRIMARY=/var/lib/rustfs/notify-webhook
+RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR_PRIMARY=${NOTIFY_WEBHOOK_QUEUE_DIR}
 RUSTFS_NOTIFY_MQTT_ENABLE_PRIMARY=${mqtt_enabled}
 RUSTFS_NOTIFY_MQTT_BROKER_PRIMARY=${MQTT_BROKER}
 RUSTFS_NOTIFY_MQTT_TOPIC_PRIMARY=${MQTT_TOPIC}
@@ -3072,26 +3073,101 @@ test_evt105() {
   rm_bucket evt105-b1
 }
 
-test_evt106() {
-  new_bucket "evt106-b1" || return 1
-  local arn
-  arn="$(get_first_arn)"
-  [ -n "${arn}" ] || { echo "no target arn"; rm_bucket evt106-b1; return 1; }
-  rc_run event add local/evt106-b1 "${arn}" --event s3:ObjectCreated:*
-  assert_rc_ok || return 1
+evt106_queue_file() {
+  {
+    printf 'set -euo pipefail\nqueue=%q\nservice_user=%q\noperation=%q\nname=%q\nmode=%q\n' \
+      "${NOTIFY_WEBHOOK_QUEUE_DIR}/rustfs-webhook-primary" "${RUSTFS_USER}" "$1" "${2:-}" "${3:-}"
+    cat <<'REMOTE'
+privileged=()
+if [ "$(id -u)" -ne 0 ]; then privileged=(sudo -n); fi
+if [ "${operation}" = list ]; then
+  "${privileged[@]}" find "${queue}" -maxdepth 1 -type f \
+    \( -name '*.event' -o -name '*.event.snappy' \) -printf '%f\n' | LC_ALL=C sort
+  exit
+fi
+case "${name}" in
+  */*) exit 1 ;;
+  *.event|*.event.snappy) ;;
+  *) exit 1 ;;
+esac
+path="${queue}/${name}"
+case "${operation}" in
+  mode) "${privileged[@]}" stat -c %a -- "${path}" ;;
+  deny) "${privileged[@]}" chmod 000 -- "${path}" ;;
+  check)
+    "${privileged[@]}" test -f "${path}"
+    [ "$(id -u "${service_user}")" -ne 0 ]
+    "${privileged[@]}" runuser -u "${service_user}" -- test ! -r "${path}"
+    ;;
+  restore)
+    if "${privileged[@]}" test -f "${path}"; then
+      "${privileged[@]}" chmod "${mode}" -- "${path}"
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+REMOTE
+  } | run_remote "${SOURCE_NODE}"
+}
+
+evt106_check_offline_replay() (
+  local before after blocked="" mode="" deadline i receiver_stopped=0
+  trap '
+    status=$?
+    if [ -n "${mode}" ] && ! evt106_queue_file restore "${blocked}" "${mode}"; then status=1; fi
+    if [ "${receiver_stopped}" -eq 1 ] && ! receiver_start; then status=1; fi
+    exit "${status}"
+  ' EXIT
+  make_test_file "${TEST_TMP}/evt106-body" 65536 || return 1
   events_reset
   receiver_stop
-  local i
-  for i in 1 2 3; do
-    aws_run s3api put-object --bucket evt106-b1 --key "off-${i}" --body ${TEST_TMP}/tier-f1
+  receiver_stopped=1
+  before="$(evt106_queue_file list)" || return 1
+  aws_run s3api put-object --bucket evt106-b1 --key off-1 --body "${TEST_TMP}/evt106-body"
+  assert_aws_ok || return 1
+
+  # Identify the single new file while the receiver is offline.
+  deadline=$((SECONDS + 20))
+  while :; do
+    after="$(evt106_queue_file list)" || return 1
+    blocked="$(LC_ALL=C comm -13 <(printf '%s\n' "${before}") <(printf '%s\n' "${after}"))"
+    [ -z "${blocked}" ] || break
+    [ "${SECONDS}" -lt "${deadline}" ] || { echo "timed out waiting for the queued off-1 event"; return 1; }
+    sleep 1
+  done
+  [[ "${blocked}" != *$'\n'* ]] || { echo "multiple unexpected queue files appeared"; return 1; }
+  mode="$(evt106_queue_file mode "${blocked}")" || return 1
+  evt106_queue_file deny "${blocked}" || return 1
+  evt106_queue_file check "${blocked}" || { echo "could not confirm the unreadable queue file"; return 1; }
+
+  for i in 2 3; do
+    aws_run s3api put-object --bucket evt106-b1 --key "off-${i}" --body "${TEST_TMP}/evt106-body"
     assert_aws_ok || return 1
   done
-  sleep 3
   receiver_start
-  # poke: a new event after recovery forces the queue to flush
-  aws_run s3api put-object --bucket evt106-b1 --key poke --body ${TEST_TMP}/tier-f1
-  assert_aws_ok || return 1
-  wait_notify 3 "off-" || return 1
+  receiver_stopped=0
+  for i in 2 3; do
+    wait_notify 1 '"key"[[:space:]]*:[[:space:]]*"off-'"$i"'"' || return 1
+  done
+  evt106_queue_file check "${blocked}" || { echo "unreadable queue entry was lost during replay"; return 1; }
+  if notify_grep '"key"[[:space:]]*:[[:space:]]*"off-1"' >/dev/null; then
+    echo "off-1 was delivered before read permission was restored"; return 1
+  fi
+
+  evt106_queue_file restore "${blocked}" "${mode}" || return 1
+  mode=""
+  wait_notify 1 '"key"[[:space:]]*:[[:space:]]*"off-1"'
+)
+
+test_evt106() {
+  new_bucket "evt106-b1" || return 1
+  local raw arn
+  raw="$(admin_api GET /rustfs/admin/v3/target/arns "")"
+  arn="$(jq -r 'first(.[] | select(endswith(":primary:webhook"))) // empty' <<<"${raw}")" || return 1
+  [ -n "${arn}" ] || { echo "no primary webhook target ARN"; return 1; }
+  rc_run event add local/evt106-b1 "${arn}" --event s3:ObjectCreated:*
+  assert_rc_ok || return 1
+  evt106_check_offline_replay || return 1
   rm_bucket evt106-b1
 }
 
