@@ -44,6 +44,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install validation Python dependencies
+        run: python3 -m pip install -r scripts/validation_ilm/requirements.txt
+
       - name: Verify catalog, migration governance lock, and CI registry
         run: |
           set -euo pipefail
