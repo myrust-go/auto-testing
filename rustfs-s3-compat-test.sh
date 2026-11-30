@@ -2953,30 +2953,39 @@ test_s3c1202() {
 }
 
 test_s3c1203() {
-  new_bucket "s3c1203-b1" || return 1
-  new_bucket "s3c1203-dst" || return 1
-  aws_run s3api put-bucket-versioning --bucket "s3c1203-b1" --versioning-configuration Status=Enabled
+  local src=s3c1203-b1 dst=s3c1203-dst request="${TEST_TMP}/s3c1203-target.json" bucket arn config code
+  new_bucket "${src}" && new_bucket "${dst}" || return 1
+  for bucket in "${src}" "${dst}"; do
+    aws_run s3api put-bucket-versioning --bucket "${bucket}" --versioning-configuration Status=Enabled
+    assert_aws_ok || return 1
+  done
+  # A distinct bucket on this endpoint is sufficient for the disabled configuration.
+  S3C_AK="${ACCESS_KEY}" S3C_SK="${SECRET_KEY}" jq -n --arg ep "${ENDPOINT#*://}" --arg dst "${dst}" \
+    --argjson secure "$([[ "${ENDPOINT}" == https://* ]] && echo true || echo false)" \
+    '{endpoint:$ep, credentials:{accessKey:env.S3C_AK, secretKey:env.S3C_SK}, targetbucket:$dst, secure:$secure, type:"replication"}' > "${request}" || return 1
+  code="$(s3_signed_curl PUT "/rustfs/admin/v3/set-remote-target?bucket=${src}" -H 'Content-Type: application/json' --data "${request}")"
+  rm -f "${request}"
+  [ "${code}" = 200 ] || { echo "register replication target returned HTTP ${code}"; return 1; }
+  arn="$(jq -er 'strings | select(startswith("arn:"))' "${TEST_TMP}/curl.out")" || return 1
+  config="$(jq -nc --arg arn "${arn}" '{Role:$arn, Rules:[{ID:"s3c1203", Status:"Disabled", Priority:1, Filter:{Prefix:""}, DeleteMarkerReplication:{Status:"Disabled"}, Destination:{Bucket:$arn}}]}')" || return 1
+  aws_run s3api put-bucket-replication --bucket "${src}" --replication-configuration "${config}"
   assert_aws_ok || return 1
-  aws_run s3api put-bucket-versioning --bucket "s3c1203-dst" --versioning-configuration Status=Enabled
+  aws_run s3api get-bucket-replication --bucket "${src}"
+  assert_aws_ok && jq -e --arg arn "${arn}" '.ReplicationConfiguration | .Role == $arn and any(.Rules[]; .ID == "s3c1203" and .Status == "Disabled" and .Destination.Bucket == $arn)' <<<"${AWS_OUT}" >/dev/null || return 1
+  aws_run s3api delete-bucket-replication --bucket "${src}"
   assert_aws_ok || return 1
-  aws_run s3api put-bucket-replication --bucket "s3c1203-b1" \
-    --replication-configuration '{"Role":"arn:aws:iam::000000000000:role/s3-replication","Rules":[{"Status":"Disabled","Priority":1,"Filter":{"Prefix":""},"Destination":{"Bucket":"arn:aws:s3:::s3c1203-dst"}}]}'
-  if [ "${AWS_CODE}" -ne 0 ]; then
-    if printf '%s' "${AWS_OUT}" | grep -qi "stale target"; then
-      echo "note: replication requires a real remote peer (not present in this environment) — unsupported"
-      rm_bucket "s3c1203-dst"
-      rm_bucket "s3c1203-b1"
-      return 2
-    fi
-    echo "put-bucket-replication failed: ${AWS_OUT}"
-    return 1
+  aws_run s3api get-bucket-replication --bucket "${src}"
+  assert_aws_fails_with ReplicationConfigurationNotFound || return 1
+  code="$(s3_signed_curl GET "/rustfs/admin/v3/list-remote-targets?bucket=${src}")"
+  [ "${code}" = 200 ] && jq -e 'type == "array"' "${TEST_TMP}/curl.out" >/dev/null || return 1
+  if jq -e --arg arn "${arn}" 'any(.[]; .arn == $arn)' "${TEST_TMP}/curl.out" >/dev/null; then
+    code="$(s3_signed_curl DELETE "/rustfs/admin/v3/remove-remote-target?bucket=${src}&arn=${arn}")"
+    [[ "${code}" = 200 || "${code}" = 204 ]] || return 1
   fi
-  aws_run s3api get-bucket-replication --bucket "s3c1203-b1"
+  aws_run s3api delete-bucket --bucket "${dst}"
   assert_aws_ok || return 1
-  aws_run s3api delete-bucket-replication --bucket "s3c1203-b1"
-  assert_aws_ok || return 1
-  rm_bucket "s3c1203-dst"
-  rm_bucket "s3c1203-b1"
+  aws_run s3api delete-bucket --bucket "${src}"
+  assert_aws_ok
 }
 
 test_s3c1204() {
@@ -3048,20 +3057,54 @@ test_s3c1205() {
   rm_bucket "s3c1205-b1"
 }
 
-test_s3c1206() {
-  new_bucket "s3c1206-b1" || return 1
-  make_test_file ${TEST_TMP}/s3c-v 512
-  aws_run s3api put-object --bucket "s3c1206-b1" --key f --body ${TEST_TMP}/s3c-v
-  aws_run s3api restore-object --bucket "s3c1206-b1" --key f --restore-request '{"Days":1}'
-  if [ "${AWS_CODE}" -eq 0 ]; then
-    echo "restore accepted (no archived tier present, treated as unsupported scenario)"
-    rm_bucket "s3c1206-b1"
-    return 2
-  fi
-  echo "note: restore-object has no archived tier in this environment (unsupported scenario)"
-  rm_bucket "s3c1206-b1"
-  return 2
-}
+test_s3c1206() (
+  local src=s3c1206-b1 dst=s3c1206-warm tier=S3C1206WARM input="${TEST_TMP}/s3c1206.bin" code deadline
+  new_bucket "${src}" && new_bucket "${dst}" || return 1
+  make_test_file "${input}" 1048576
+  aws_run s3api put-object --bucket "${src}" --key f --body "${input}"
+  assert_aws_ok || return 1
+  aws_run s3api restore-object --bucket "${src}" --key f --restore-request '{"Days":1}'
+  assert_aws_fails_with InvalidObjectState || return 1
+  rc_run ilm tier add rustfs "${tier}" local --endpoint "${ENDPOINT}" --bucket "${dst}" --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}"
+  assert_rc_ok || return 1
+  cleanup_restore_tier() {
+    aws_run s3api delete-bucket-lifecycle --bucket "${src}"
+    aws_run s3api delete-object --bucket "${src}" --key f
+    assert_aws_ok || return 1
+    rc_run ilm tier remove "${tier}" local --force
+    assert_rc_ok || return 1
+    rc_run rm --recursive --force "local/${dst}/"
+    assert_rc_ok || return 1
+    aws_run s3api delete-bucket --bucket "${dst}"
+    assert_aws_ok || return 1
+    aws_run s3api delete-bucket --bucket "${src}"
+    assert_aws_ok
+  }
+  trap 'cleanup_restore_tier || exit 1' EXIT
+  rc_run ilm rule add "local/${src}" --storage-class "${tier}" --transition-days 0
+  assert_rc_ok || return 1
+  code="$(s3_signed_curl POST "/rustfs/admin/v3/ilm/transition/run?bucket=${src}")"
+  [[ "${code}" = 200 || "${code}" = 201 || "${code}" = 202 ]] || { echo "transition returned HTTP ${code}"; return 1; }
+  deadline=$((SECONDS+120))
+  while :; do
+    aws_run s3api head-object --bucket "${src}" --key f
+    if [ "${AWS_CODE}" -eq 0 ] && jq -e --arg tier "${tier}" '.StorageClass == $tier' <<<"${AWS_OUT}" >/dev/null; then break; fi
+    [ "${SECONDS}" -lt "${deadline}" ] || { echo "object did not reach the configured tier"; return 1; }
+    sleep 2
+  done
+  aws_run s3api restore-object --bucket "${src}" --key f --restore-request '{"Days":1}'
+  assert_aws_ok || return 1
+  deadline=$((SECONDS+90))
+  while :; do
+    aws_run s3api head-object --bucket "${src}" --key f
+    if [ "${AWS_CODE}" -eq 0 ] && jq -e '(.Restore // "") | startswith("ongoing-request=\"false\"")' <<<"${AWS_OUT}" >/dev/null; then break; fi
+    [ "${SECONDS}" -lt "${deadline}" ] || { echo "archived object did not finish restoring"; return 1; }
+    sleep 2
+  done
+  aws_run s3api get-object --bucket "${src}" --key f "${TEST_TMP}/s3c1206-restored.bin"
+  assert_aws_ok && cmp -s "${input}" "${TEST_TMP}/s3c1206-restored.bin" || { echo "restored readback differs or failed"; return 1; }
+  echo "RestoreObject completed and the archived payload matched"
+)
 
 # ---------- 13. Error semantics ----------
 
@@ -3109,12 +3152,13 @@ test_s3c1303() {
 
 test_s3c1304() {
   new_bucket "s3c1304-b1" || return 1
-  # malformed XML body for lifecycle
-  aws_run s3api put-bucket-lifecycle-configuration --bucket "s3c1304-b1" \
-    --lifecycle-configuration '{"Rules":['
-  assert_aws_fails_with "MalformedXML|InvalidRequest|400|ParamValidation" || return 1
-  # invalid max-keys
   local code
+  printf '%s' '<LifecycleConfiguration><Rule>' > "${TEST_TMP}/s3c1304.xml"
+  local md5
+  md5="$(openssl dgst -md5 -binary "${TEST_TMP}/s3c1304.xml" | openssl base64 -A)" || return 1
+  code="$(s3_signed_curl PUT "/s3c1304-b1?lifecycle" -H 'Content-Type: application/xml' -H "Content-MD5: ${md5}" --data "${TEST_TMP}/s3c1304.xml")"
+  [ "${code}" = 400 ] && grep -Eq '<Code>(MalformedXML|InvalidRequest)</Code>' "${TEST_TMP}/curl.out" \
+    || { echo "truncated lifecycle XML did not receive an S3 parse error (HTTP ${code})"; return 1; }
   code="$(s3_signed_curl GET "/s3c1304-b1?list-type=2&max-keys=notanumber")"
   [ "${code}" = "400" ] || { echo "invalid max-keys returned ${code}: $(head -c 200 "${TEST_TMP}/curl.out")"; return 1; }
   rm_bucket "s3c1304-b1"

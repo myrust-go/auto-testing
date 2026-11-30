@@ -588,6 +588,7 @@ validation_write_result() {
   if [ "${VALIDATION_CASE}" = scanner.status-readiness ] || [[ "${VALIDATION_CASE}" == ilm.* ]]; then
     profile=ilm-2x4
   fi
+  if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then profile=configured-endpoint; fi
   local args=("${SCRIPT_DIR}/scripts/validation_result.py"
     --case-id "${VALIDATION_CASE}" --profile "${profile}"
     --result-file "${VALIDATION_ARTIFACTS_DIR}/cases/${VALIDATION_CASE}.json"
@@ -1732,8 +1733,13 @@ main() {
     env_setup "${topo}"
     CURRENT_TOPOLOGY="${topo}"
     if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
-      VALIDATION_BINARY_SHA256="$(printf 'sha256sum /usr/bin/rustfs\n' | run_remote "${NODES[0]}" | awk '{print $1}')"
+      VALIDATION_BINARY_SHA256="$(printf 'sudo -n sha256sum /proc/$(systemctl show -p MainPID --value rustfs)/exe\n' | run_remote "${NODES[0]}" | awk '{print $1}')"
       [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installed RustFS binary SHA-256 unavailable"
+      if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then
+        RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" python3 "${SCRIPT_DIR}/scripts/validation_topology.py" \
+          --endpoint="${ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
+          --output "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/topology.json" || warn "running topology could not be verified"
+      fi
     fi
     PASS=0; FAIL=0; UNSUPPORTED=0; FAILED_TESTS=()
     if [ "${VALIDATION_SOURCE_CASE_ID}" = STOR-137 ]; then

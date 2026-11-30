@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -43,6 +44,8 @@ from scripts.validation_scanner_all_in_one.topology import (
     render_systemd_env,
     validate_topology_spec,
 )
+from scripts.validation_scanner_usage.client import Evidence, ProbeError
+from unittest.mock import Mock
 
 
 def _sha(label: str) -> str:
@@ -307,6 +310,77 @@ def _healthy_observations() -> dict:
 
 
 class TopologyAndLeaseTests(unittest.TestCase):
+    def test_operator_scanner_lease_uses_the_same_four_node_quarantine(self):
+        run_id = "d7c1b640-bbb8-4c67-9759-4e9bb7641caa"
+        spec = build_topology(run_prefix="operator")
+        active = {}
+        def transition(node, user, mode, identity):
+            self.assertEqual(identity.get("operator_run_id"), run_id)
+            self.assertNotIn("run_id", identity)
+            if mode == "check" and node in active:
+                raise ValueError("quarantined")
+            if mode == "enter":
+                self.assertNotIn(node, active)
+                active[node] = identity
+            if mode in ("verify", "finish"):
+                self.assertEqual(active[node], identity)
+            if mode == "finish":
+                del active[node]
+        env = {"RUSTFS_SCANNER_OPERATOR_RUN_ID": run_id}
+        lease = FleetLease(spec, env=env, execute=transition)
+        lease.enter()
+        self.assertEqual(set(active), set(spec.site_a.nodes))
+        with self.assertRaisesRegex(ValueError, "quarantined"):
+            lease.check()
+        lease.finish("success")
+        self.assertEqual(active, {})
+        with self.assertRaisesRegex(ValueError, "Actions"):
+            FleetLease(spec, env=dict(env, GITHUB_RUN_ID="42"), execute=transition).check()
+        with self.assertRaisesRegex(ValueError, "UUIDv4"):
+            FleetLease(spec, env={"RUSTFS_SCANNER_OPERATOR_RUN_ID": "42"}, execute=transition).check()
+
+    def test_remote_target_cleanup_requires_confirmed_absence(self) -> None:
+        arn = "arn:rustfs:replication::peer:archive"
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LiveAllInOneDriver(build_topology(run_prefix="cleanup"), Evidence(Path(tmp)))
+            for response, clean in (([], True), ([{"arn": "other"}], True), ([{"arn": arn}], False),
+                                    ([{}], False), ({}, False), (ProbeError("unavailable"), False)):
+                with self.subTest(response=response):
+                    driver._configured_remote_targets = [("source", arn)]
+                    client = Mock()
+                    client.admin_request.side_effect = [ProbeError("already removed"), response]
+                    errors = driver._teardown_control_plane(client)
+                    self.assertEqual(not errors, clean)
+                    self.assertEqual(driver._configured_remote_targets, [] if clean else [("source", arn)])
+                    self.assertEqual(client.admin_request.call_args.args[1], "/rustfs/admin/v3/list-remote-targets")
+
+    def test_midcase_failure_records_cleanup_and_releases_the_lease(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for dirty in (False, True):
+                with self.subTest(dirty=dirty):
+                    spec = build_topology(run_prefix="early-failure")
+                    client = Mock()
+                    client.admin_request.side_effect = ProbeError("initial status unavailable")
+                    lease = Mock(entered=False)
+                    lease.enter.side_effect = lambda: setattr(lease, "entered", True)
+                    def finish(outcome):
+                        lease.entered = False
+                        return {"state": "clean" if outcome == "success" else "quarantined"}
+                    lease.finish.side_effect = finish
+                    driver = LiveAllInOneDriver(spec, Evidence(Path(tmp)), client_factory=lambda *_: client,
+                                                lease_factory=lambda *_: lease)
+                    driver._scan_orphan_files_on_nodes = Mock(return_value=["remaining"] if dirty else [])
+                    with self.assertRaisesRegex(ProbeError, "initial status unavailable"):
+                        driver.run_case(ALL_IN_ONE_CASES[0])
+                    lease.finish.assert_called_once_with("failure" if dirty else "success")
+                    self.assertEqual(driver.last_cleanup["status"], "FAIL" if dirty else "PASS")
+
+    def test_bitrot_seed_exceeds_the_versioned_inline_threshold_on_four_nodes(self) -> None:
+        spec = build_topology("all-in-one-4x4-rep2-tier", run_prefix="shard-layout")
+        self.assertEqual(spec.non_inline_bytes, 4 * 1024 * 1024)
+        with self.assertRaisesRegex(ValueError, "per data shard"):
+            validate_topology_spec(replace(spec, non_inline_bytes=160 * 1024))
+
     def test_full_4x4_rep2_tier_topology_and_env_flags(self) -> None:
         spec = build_topology("all-in-one-4x4-rep2-tier", run_prefix="aio-unit")
         self.assertEqual(spec.profile, "all-in-one-4x4-rep2-tier")

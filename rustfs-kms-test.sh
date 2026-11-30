@@ -736,8 +736,10 @@ validation_write_evidence() {
 
 validation_write_result() {
   local verdict="$1" reason="$2" cleanup_status="$3" item
+  local profile=single-1disk
+  if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then profile=configured-endpoint; fi
   local args=("${SCRIPT_DIR}/scripts/validation_result.py"
-    --case-id "${VALIDATION_CASE}" --profile single-1disk
+    --case-id "${VALIDATION_CASE}" --profile "${profile}"
     --result-file "${VALIDATION_ARTIFACTS_DIR}/cases/${VALIDATION_CASE}.json"
     --verdict "${verdict}" --cleanup-status "${cleanup_status}")
   if [ -n "${reason}" ]; then args+=(--reason "${reason}"); fi
@@ -1571,15 +1573,28 @@ test_kms106() {
 }
 
 test_kms107() {
-  # Requires RUSTFS_KMS_CONFIG_SECRET in the node env (passed via --extra-env).
-  local node="${NODES[0]}"
-  if ! ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" 'grep -q RUSTFS_KMS_CONFIG_SECRET /etc/default/rustfs' 2>/dev/null; then
-    echo "note: RUSTFS_KMS_CONFIG_SECRET not configured; sealing check skipped"
-    return 2
-  fi
-  local sealed
-  sealed="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" 'grep -rl "RUSTFS-KMS-ENC\[v1\]" /var/lib/rustfs/kms 2>/dev/null | head -1' 2>/dev/null || true)"
-  [ -n "${sealed}" ] || { echo "no sealed config file found under /var/lib/rustfs/kms"; return 1; }
+  local node="${NODES[0]}" host matched=0
+  local -a workers=()
+  read -r -a workers <<<"$(topology_nodes "${CURRENT_TOPOLOGY}")"
+  # Persist an explicit configuration even when KMS-107 runs by itself.
+  test_kms102 || return 1
+  for host in "${workers[@]}"; do
+    if ssh "${SSH_OPTS[@]}" "${SSH_USER}@${host}" 'sudo -n bash -s' <<'CHECK_CONFIG'
+for config in /data/rustfs{1..4}/mnmd/.rustfs.sys/config/kms_config.json; do
+  for shard in "$config/xl.meta" "$config"/*/part.*; do
+    [ -f "$shard" ] && grep -aFq 'RUSTFS-KMS-ENC[v1]:' "$shard" && exit 0
+  done
+done
+exit 1
+CHECK_CONFIG
+    then matched=1; break; fi
+  done
+  [ "${matched}" -eq 1 ] || { echo "sealed field missing from the persisted KMS configuration"; return 1; }
+  new_bucket kms107-sealed || return 1
+  make_test_file "${TEST_TMP}/kms107-original" 4096
+  aws_run s3api put-object --bucket kms107-sealed --key probe --body "${TEST_TMP}/kms107-original" \
+    --server-side-encryption aws:kms --ssekms-key-id "${KMS_DEFAULT_KEY_ID}"
+  assert_aws_ok || return 1
   service_action restart "${node}" || return 1
   wait_endpoint_ready || { echo "endpoint not ready after restart"; return 1; }
   local waited=0 out code
@@ -1589,6 +1604,12 @@ test_kms107() {
     sleep 3; waited=$((waited+3))
   done
   [ "${waited}" -lt 90 ] || { echo "KMS not running after sealed-config restart: HTTP ${code}: ${out}"; return 1; }
+  aws_run s3api get-object --bucket kms107-sealed --key probe "${TEST_TMP}/kms107-restored"
+  assert_aws_ok && cmp -s "${TEST_TMP}/kms107-original" "${TEST_TMP}/kms107-restored" || return 1
+  aws_run s3api delete-object --bucket kms107-sealed --key probe
+  assert_aws_ok || return 1
+  aws_run s3api delete-bucket --bucket kms107-sealed
+  assert_aws_ok
 }
 
 test_kms108() {
@@ -2351,7 +2372,10 @@ main() {
     [ "${#SELECTED_TOPOLOGIES[@]}" -eq 0 ] || die "--validation-case chooses its own topology"
     [ "${KEEP_ENV}" -eq 0 ] || die "--validation-case requires environment teardown"
     SELECTED_TOPOLOGIES=("${TOPO_SINGLE_SINGLE}")
-    backends_arg=local
+    case "${VALIDATION_SOURCE_CASE_ID:-}" in
+      KMS-204|KMS-211|KMS-307) backends_arg=vault-kv2 ;;
+      *) backends_arg=local ;;
+    esac
     if [ "${DRY_RUN}" -eq 0 ]; then
       [ -n "${VALIDATION_ARTIFACTS_DIR}" ] || die "--validation-case requires --validation-artifacts-dir"
       [ -n "${VALIDATION_CANDIDATE_MANIFEST}" ] || die "--validation-case requires --candidate-manifest"
@@ -2382,6 +2406,12 @@ main() {
   need_cmd jq "JSON processor"
   need_cmd curl "HTTP client"
   need_cmd openssl "OpenSSL (SigV4)"
+  if [ "${DRY_RUN}" -eq 0 ] && [[ -z "${SELECTED_CASES}" || ",${SELECTED_CASES}," == *,KMS-107,* ]] \
+      && ! grep -q '^RUSTFS_KMS_CONFIG_SECRET=' <<<"${KMS_EXTRA_ENV}"; then
+    local config_secret
+    config_secret="$(openssl rand -hex 32)" || die "could not generate the KMS test configuration secret"
+    KMS_EXTRA_ENV="${KMS_EXTRA_ENV:+${KMS_EXTRA_ENV}$'\n'}RUSTFS_KMS_CONFIG_SECRET=${config_secret}"
+  fi
   need_cmd python3 "Python 3 (SSE contract cases, validation result writer)"
   [ -f "${SCRIPT_DIR}/scripts/sse_contract_cases.py" ] || die "missing scripts/sse_contract_cases.py"
   log "nodes: ${NODES[*]}  package: $(resolve_package_url)"
@@ -2402,8 +2432,13 @@ main() {
       fi
       env_setup "${topo}"
       if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
-        VALIDATION_BINARY_SHA256="$(printf 'sha256sum /usr/bin/rustfs\n' | run_remote "${NODES[0]}" | awk '{print $1}')"
+        VALIDATION_BINARY_SHA256="$(printf 'sudo -n sha256sum /proc/$(systemctl show -p MainPID --value rustfs)/exe\n' | run_remote "${NODES[0]}" | awk '{print $1}')"
         [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installed RustFS binary SHA-256 unavailable"
+        if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then
+          RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" python3 "${SCRIPT_DIR}/scripts/validation_topology.py" \
+            --endpoint="${ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
+            --output "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/topology.json" || warn "running topology could not be verified"
+        fi
       fi
       PASS=0; FAIL=0; UNSUPPORTED=0; FAILED_TESTS=()
       KMS_KEY_ID=""
