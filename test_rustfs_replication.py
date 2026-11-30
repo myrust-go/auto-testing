@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the real replicated-delete case without a cluster."""
 
+import json
 import os
 import subprocess
 import unittest
@@ -66,6 +67,34 @@ aws_run_site2() {
 
     def test_rejects_failed_listing_even_with_empty_json(self):
         self.assertNotEqual(self.run_case("list_error").returncode, 0)
+
+
+class SiteReplicationTests(unittest.TestCase):
+    def test_both_sites_report_exactly_two_distinct_deployments(self):
+        source = (ROOT / "rustfs-replication-test.sh").read_text()
+        case = source[source.index("test_site101() {"):source.index("\n# admin_wait_user")]
+        harness = r"""
+API_ENDPOINT=http://first
+SITE2_ENDPOINT=http://second
+endpoint_host_prefix() { echo site; }
+site_add_payload() { echo '{}'; }
+signed_request() { echo '{"success":true}'; }
+signed_code() { echo 200; }
+admin_api() { echo "$FIRST"; }
+site2_admin_api() { echo "$SECOND"; }
+"""
+        def info(ids):
+            return json.dumps({"enabled": True, "sites": [{"deploymentID": value} for value in ids]})
+
+        valid = ["a", "b"]
+        for first, second in ((valid, valid), (valid + [""], valid), (valid, valid + [""]), (valid, ["a", "a"])):
+            with self.subTest(first=first, second=second):
+                result = subprocess.run(
+                    ["bash", "-c", harness + case + "\ntest_site101"],
+                    env={**os.environ, "FIRST": info(first), "SECOND": info(second)},
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode == 0, first == second == valid, result.stdout + result.stderr)
 
 
 class ReplicationPollingTests(unittest.TestCase):

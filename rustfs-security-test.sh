@@ -525,7 +525,13 @@ assert_aws_ok() {
 }
 
 aws_error_code() {
-  printf '%s\n' "${AWS_OUT}" | sed -n 's/^An error occurred (\([A-Za-z0-9]*\)) when calling .*/\1/p'
+  local line pattern='An error occurred \(([A-Za-z0-9]+)\) when calling '
+  while IFS= read -r line; do
+    if [[ "${line}" =~ ${pattern} ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  done <<< "${AWS_OUT}"
 }
 
 assert_aws_denied() {
@@ -731,7 +737,7 @@ case_iam_105_readonly_boundary() {
   if [ "${bucket_created}" -eq 1 ]; then
     aws_run s3api delete-object --bucket "${bucket}" --key "${key}"
     assert_aws_ok "cleanup readonly object" || result=1
-    rm_bucket "${bucket}"
+    aws_run s3api delete-bucket --bucket "${bucket}"
     assert_aws_ok "cleanup readonly bucket" || result=1
   fi
   admin_user_remove "${user}" >/dev/null

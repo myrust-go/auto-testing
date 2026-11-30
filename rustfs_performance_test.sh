@@ -151,7 +151,7 @@ run_remote() {
     printf '%s\n' "${script}" | sed 's/^/    | /'
     return 0
   fi
-  log "==> ${node}: executing remote script"
+  log "==> ${node}: executing remote script" >&2
   ( ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" 'bash -s' <<<"${script}" )
 }
 
@@ -486,7 +486,7 @@ record_performance_candidate() {
     target="${targets[index]}"
     [[ "${target}" =~ ^[[:alnum:]][[:alnum:].-]*:9000$ ]] \
       || die "candidate budget requires a direct Warp target at port 9000: ${target}"
-    address="$(getent ahosts "${target%:9000}" | awk '$2 == "STREAM" {print $1}' | sort -u)"
+    address="$(getent ahostsv4 "${target%:9000}" | awk '$2 == "STREAM" {print $1}' | sort -u)"
     [[ "${address}" =~ ^[0-9.]+$ ]] || die "Warp target must resolve to a single IPv4 address: ${target}"
     [ -z "${seen_addresses[${address}]:-}" ] || die "Warp targets share an address: ${address}"
     seen_addresses[${address}]=1
@@ -509,6 +509,8 @@ step5_benchmark() {
   fi
   local benchmark_rc=0
   if [ -n "${WARP_BUDGET_FILE}" ]; then
+    need_cmd getent "resolve direct Warp targets"
+    need_cmd cmp "compare candidate receipts"
     [[ "${PACKAGE_SHA256}" =~ ^[0-9A-Fa-f]{64}$ ]] || die "a performance budget requires the candidate package SHA-256"
     [[ "${BENCH_SCRIPT}" -ef "${_SCRIPT_DIR}/rustfs_performance_testing.sh" ]] \
       || die "a performance budget requires the repository benchmark script"

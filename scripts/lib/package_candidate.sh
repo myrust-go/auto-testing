@@ -6,10 +6,13 @@ verify_running_package_candidate() {
   receipt="$({
     printf 'set -euo pipefail\n'
     printf 'SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo -n"\n'
-    printf 'pkg="%s"\n' "${package}"
-    printf 'printf "%%s  %%s\\n" "%s" "$pkg" | sha256sum --check --status\n' "${expected_sha,,}"
+    printf 'pkg=%q\n' "${package}"
+    printf 'expected=%q\n' "${expected_sha,,}"
     cat <<'REMOTE'
+package_hash="$(sha256sum < "$pkg")"
+[[ "${package_hash%% *}" == "$expected" ]]
 candidate="$(dpkg-deb --fsys-tarfile "$pkg" | tar -xOf - ./usr/bin/rustfs | sha256sum)"
+[[ "$(systemctl show --property=ActiveState --value rustfs)" == active ]]
 pid="$(systemctl show --property=MainPID --value rustfs)"
 [[ "$pid" =~ ^[1-9][0-9]*$ ]]
 running="$(${SUDO} sha256sum "/proc/${pid}/exe")"

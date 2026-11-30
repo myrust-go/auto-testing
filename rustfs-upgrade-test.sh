@@ -668,7 +668,7 @@ monitor_upgrade_io() {
 }
 
 stop_upgrade_observation() {
-  [ -n "${UPGRADE_PROBE_PID}" ] || return 0
+  [ -n "${UPGRADE_PROBE_PID:-}" ] || return 0
   touch "${UPGRADE_PROBE_STOP}" || {
     kill "${UPGRADE_PROBE_PID}" 2>/dev/null || true
   }

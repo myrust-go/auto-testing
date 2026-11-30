@@ -1084,6 +1084,7 @@ run_all_site_tests() {
 
 test_site101() {
   local body
+  local valid_sites='.enabled == true and (.sites | length == 2) and ([.sites[].deploymentID | strings | select(length > 0)] | unique | length == 2)'
   [ "${API_ENDPOINT%/}" != "${SITE2_ENDPOINT%/}" ] || { echo "site replication requires different endpoints"; return 1; }
   # The add request must reach a node directly (not the LB): the server
   # derives the local site's endpoint from the request Host header, and with
@@ -1098,12 +1099,12 @@ test_site101() {
     || { echo "site add not successful: ${body}"; return 1; }
   body="$(admin_api GET "/rustfs/admin/v3/site-replication/info")"
   [ "$(signed_code)" = "200" ] || { echo "site-replication/info HTTP $(signed_code): ${body}"; return 1; }
-  printf '%s' "${body}" | jq -e '.enabled == true and ([.sites[].deploymentID | strings | select(length > 0)] | length == 2 and (unique | length == 2))' >/dev/null 2>&1 \
+  printf '%s' "${body}" | jq -e "${valid_sites}" >/dev/null 2>&1 \
     || { echo "site info does not show 2 distinct enabled deployments: ${body}"; return 1; }
   # The peer entry must be visible from site2 as well.
   body="$(site2_admin_api GET "/rustfs/admin/v3/site-replication/info")"
   [ "$(signed_code)" = "200" ] || { echo "site2 info HTTP $(signed_code): ${body}"; return 1; }
-  printf '%s' "${body}" | jq -e '.enabled == true and ([.sites[].deploymentID | strings | select(length > 0)] | length == 2 and (unique | length == 2))' >/dev/null 2>&1 \
+  printf '%s' "${body}" | jq -e "${valid_sites}" >/dev/null 2>&1 \
     || { echo "site2 does not show 2 distinct enabled deployments: ${body}"; return 1; }
 }
 

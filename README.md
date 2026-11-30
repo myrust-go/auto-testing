@@ -96,9 +96,10 @@ with its artifacts and reuses it for `--parse-only`. An invocation without a
 budget reports execution and captures metrics. Run the fleet wrapper
 `rustfs_performance_test.sh` with `RUSTFS_WARP_BUDGET_FILE` and a package
 SHA-256 to verify the direct Warp targets and running services before and
-after measurement. The
-performance workflow reads the budget from the `RUSTFS_WARP_BUDGET_JSON`
-repository variable and retains both candidate receipts.
+after measurement. When a dispatch input or chain manifest supplies the package
+SHA-256, the performance workflow applies the `RUSTFS_WARP_BUDGET_JSON`
+repository variable and retains both candidate receipts. Runs without a
+package SHA-256 report metrics only.
 
 ### In-place upgrade observation
 

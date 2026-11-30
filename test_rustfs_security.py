@@ -91,7 +91,6 @@ admin_user_remove() { echo user-cleanup >> "$TEST_TMP/steps"; }
 admin_policy_attach() { :; }
 admin_api_code() { echo 200; }
 new_bucket() { :; }
-rm_bucket() { echo bucket-cleanup >> "$TEST_TMP/steps"; }
 aws_run() {
   AWS_CODE=0 AWS_OUT=""
   case "$2" in
@@ -101,6 +100,10 @@ aws_run() {
       if [ "$SCENARIO" = wrong-bytes ]; then echo corrupt > "${@: -1}"; fi
       ;;
     delete-object) rm -f "$TEST_TMP/object" ;;
+    delete-bucket)
+      echo bucket-cleanup >> "$TEST_TMP/steps"
+      if [ "$SCENARIO" = bucket-cleanup-fails ]; then AWS_CODE=254; fi
+      ;;
     *) return 99 ;;
   esac
 }
@@ -117,7 +120,7 @@ aws_run_as() {
         unexpected-write) cp "${@: -1}" "$TEST_TMP/object" ;;
         missing-fixture) AWS_CODE=255; AWS_OUT="Unable to read file AccessDenied" ;;
         wrong-error) AWS_CODE=254; AWS_OUT="An error occurred (NoSuchBucket) when calling the PutObject operation: AccessDenied" ;;
-        *) AWS_CODE=254; AWS_OUT="An error occurred (AccessDenied) when calling the PutObject operation: denied" ;;
+        *) AWS_CODE=254; AWS_OUT=$'fatal error: An error occurred (AccessDenied) when calling the PutObject operation: denied\nAn error occurred (OtherError) when calling the Retry operation' ;;
       esac
       ;;
     *) return 99 ;;
@@ -130,7 +133,7 @@ aws_run_as() {
             "case_iam_105_readonly_boundary",
         ))
         for scenario in ("expected", "unexpected-write", "allowed-read-fails", "missing-fixture",
-                         "wrong-error", "wrong-bytes"):
+                         "wrong-error", "wrong-bytes", "bucket-cleanup-fails"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
                 result = subprocess.run(
                     ["bash", "-c", harness + helpers + "\nif case_iam_105_readonly_boundary; then exit 0; else exit 1; fi"],

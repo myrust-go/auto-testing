@@ -21,7 +21,7 @@ on:
         required: false
         type: string
       package_sha256:
-        description: SHA-256 of the candidate Debian package
+        description: SHA-256 of the candidate Debian package (enables the configured performance budget)
         required: false
         type: string
       test_method:
@@ -202,9 +202,11 @@ jobs:
         env:
           PERFORMANCE_BUDGET_JSON: ${{ vars.RUSTFS_WARP_BUDGET_JSON }}
         run: |
-          if [ -n "${PERFORMANCE_BUDGET_JSON}" ]; then
+          if [ -n "${PERFORMANCE_BUDGET_JSON}" ] && [ -n "${RUSTFS_PACKAGE_SHA256:-${PACKAGE_SHA256:-}}" ]; then
             export RUSTFS_WARP_BUDGET_FILE="${FUNCTIONAL_ARTIFACTS_DIR}/performance-budget.json"
             printf '%s\n' "${PERFORMANCE_BUDGET_JSON}" > "${RUSTFS_WARP_BUDGET_FILE}"
+          elif [ -n "${PERFORMANCE_BUDGET_JSON}" ]; then
+            echo "::notice::Collecting metrics without a budget because no candidate package SHA-256 was supplied."
           fi
           ./rustfs_performance_test.sh \
             --step 5 -y \

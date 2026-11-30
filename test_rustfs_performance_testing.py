@@ -485,26 +485,30 @@ def client(*args, **kwargs): return Client()
 
 class PerformanceCandidateTests(unittest.TestCase):
     def test_budget_targets_must_bind_to_each_verified_node(self):
-        script = Path(__file__).with_name("rustfs_performance_test.sh").read_text()
-        verify = script[script.index("record_performance_candidate() {"):script.index("\nstep5_benchmark() {")]
         harness = r"""
 set -Eeuo pipefail
+RUSTFS_PERF_SCRIPT_SOURCE_ONLY=1 source "$1"
 NODES=(first second)
 PACKAGES_DIR=/fixture
 PACKAGE_FILE=candidate.deb
 PACKAGE_SHA256=fixture
 getent() {
+  case "$1" in
+    ahosts) echo "2001:db8::1 STREAM $2" ;;
+    ahostsv4) : ;;
+    *) return 1 ;;
+  esac
   case "$2" in
     assigned-one) echo '192.0.2.1 STREAM assigned-one' ;;
     assigned-two) echo '192.0.2.2 STREAM assigned-two' ;;
     wrong-target) echo '192.0.2.3 STREAM wrong-target' ;;
   esac
 }
-run_remote() {
+ssh() {
   cat >/dev/null
-  case "$1" in
-    first) echo '192.0.2.1' ;;
-    second) echo '192.0.2.2' ;;
+  case "${@: -2:1}" in
+    *@first) echo '192.0.2.1' ;;
+    *@second) echo '192.0.2.2' ;;
   esac
 }
 verify_running_package_candidate() { printf '%s\tfixture\tfixture\t42\n' "$1"; }
@@ -520,8 +524,8 @@ record_performance_candidate "$RECEIPT"
             with self.subTest(targets=targets), tempfile.TemporaryDirectory() as directory:
                 receipt = Path(directory) / "candidate.tsv"
                 result = subprocess.run(
-                    ["bash", "-c", verify + "\n" + harness],
-                    env={**os.environ, "WARP_HOST": targets, "RECEIPT": str(receipt)},
+                    ["bash", "-c", harness, "bash", str(ROOT / "rustfs_performance_test.sh")],
+                    env={**os.environ, "RUSTFS_WARP_HOST": targets, "RECEIPT": str(receipt)},
                     capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)

@@ -1,5 +1,6 @@
 """Upgrade harness regression tests; no SSH, Docker or RustFS is contacted."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -170,40 +171,43 @@ upgrade_observation_status "$TEST_TMP/ledger"
 set -Eeuo pipefail
 source "$HELPER"
 id() { echo 0; }
-dpkg-deb() { printf package-binary; }
+dpkg-deb() { [[ "$2" == "$PACKAGE_PATH" ]] && printf package-binary; }
 tar() { cat; }
 systemctl() {
-  if [ "$MODE" = stopped ]; then echo 0; else echo 42; fi
+  case "$2" in
+    --property=ActiveState)
+      case "$MODE" in
+        activating|deactivating) echo "$MODE" ;;
+        *) echo active ;;
+      esac ;;
+    --property=MainPID)
+      if [ "$MODE" = stopped ]; then echo 0; else echo 42; fi ;;
+    *) return 1 ;;
+  esac
 }
 sha256sum() {
-  case "${1:-}" in
-    --check)
-      read -r hash _ || return 1
-      [ "$MODE" != wrong-package ] && [ "$hash" = "$PACKAGE_DIGEST" ]
-      ;;
-    /proc/42/exe)
-      if [ "$MODE" = wrong-process ]; then
-        printf '%064d  -\\n' 1
-      else
-        printf '%064d  -\\n' 2
-      fi
-      ;;
-    "") cat >/dev/null; printf '%064d  -\\n' 2 ;;
-    *) return 99 ;;
-  esac
+  if [[ "${1:-}" == /proc/42/exe ]]; then
+    if [[ "$MODE" == wrong-process ]]; then printf other; else printf package-binary; fi | command sha256sum
+  else
+    command sha256sum "$@"
+  fi
 }
 export -f id dpkg-deb tar systemctl sha256sum
 run_remote() { bash -s; }
-verify_running_package_candidate fixture /path/candidate.deb "$PACKAGE_DIGEST"
+verify_running_package_candidate fixture "$PACKAGE_PATH" "$PACKAGE_DIGEST"
 """
-        digest = "a" * 64
+        package = self.directory / 'candidate "$build" package.deb'
+        package.write_bytes(b"package fixture")
+        digest = hashlib.sha256(package.read_bytes()).hexdigest()
+        binary_digest = hashlib.sha256(b"package-binary").hexdigest()
         helper = ROOT / "scripts" / "lib" / "package_candidate.sh"
-        for mode in ("ok", "wrong-package", "wrong-process", "stopped"):
+        for mode in ("ok", "wrong-package", "wrong-process", "stopped", "activating", "deactivating"):
             with self.subTest(mode=mode):
-                result = self.bash(harness, HELPER=str(helper), MODE=mode, PACKAGE_DIGEST=digest)
+                result = self.bash(harness, HELPER=str(helper), MODE=mode, PACKAGE_PATH=str(package),
+                                   PACKAGE_DIGEST="0" * 64 if mode == "wrong-package" else digest)
                 self.assertEqual(result.returncode == 0, mode == "ok", result.stdout + result.stderr)
                 if mode == "ok":
-                    self.assertEqual(result.stdout.strip().split("\t"), ["fixture", digest, f"{2:064d}", "42"])
+                    self.assertEqual(result.stdout.strip().split("\t"), ["fixture", digest, binary_digest, "42"])
 
     def lifecycle(self, mode="pass", extra=()):
         artifacts = self.directory / "artifacts"
