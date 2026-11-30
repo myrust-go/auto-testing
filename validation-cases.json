@@ -11866,6 +11866,236 @@
           }
         }
       ]
+    },
+    {
+      "id": "scanner-all-in-one",
+      "origin": "auto-testing",
+      "target_environments": [
+        "all-in-one-4x4-rep2-tier",
+        "smoke-single-4disk",
+        "configured-endpoint"
+      ],
+      "required_capabilities": [
+        "explicit-endpoint",
+        "candidate-provenance",
+        "all-6-scanner-duties"
+      ],
+      "cases": [
+        {
+          "id": "scanner.all-in-one.steady-convergence",
+          "source_status": "implemented",
+          "priority": "P0",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "journal",
+            "ssh"
+          ],
+          "assertions": [
+            "All six ScannerWorkSource duties (usage, lifecycle, bucket_replication, site_replication, heal, bitrot) execute concurrently on the all-in-one topology with positive checked and queued/executed deltas and zero post-recovery missed or failed counts (INV-6).",
+            "WORM-protected versions (COMPLIANCE, GOVERNANCE, and LegalHold=ON) survive concurrent ILM expiration, quota eviction, replication deletes, and heal with intact SHA-256 payloads (INV-3).",
+            "Autonomous scanner deep scan discovers and heals cold shard bitrot and degraded-write MRF debt with correlated rustfs::scanner scan_mode=Deep and source=scanner journal evidence, and without propagating corrupt bytes to remote tier or replication peers (INV-1).",
+            "After quiescence and a fenced scanner cycle, every bucket reaches usage_value_state == certified with exact object, version, delete-marker, and logical-byte counts matching independent paginated S3 inventories (INV-5).",
+            "Suite cleanup removes all owned buckets, leaves zero orphan residue, and releases the functional environment lease cleanly (INV-8)."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/validation_scanner_all_in_one/run_case.sh",
+            "topology": "all-in-one-4x4-rep2-tier"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-all-in-one-test.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "scanner.all-in-one.cross-feature-races",
+          "source_status": "implemented",
+          "priority": "P0",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "journal",
+            "ssh"
+          ],
+          "assertions": [
+            "Cold objects with injected shard bitrot that trigger ILM transition or bucket/site replication are reconstructed before propagation so remote tier and peer sites receive byte-identical SHA-256 payloads (INV-1).",
+            "Objects and versions expired by ILM or deleted during an offline-node window never resurrect after node rejoin, MRF replay, read-repair, or site-replication resync, and bidirectional replication exhibits zero queues stuck or replication loops (INV-2, INV-4).",
+            "Objects corrupted beyond parity redundancy are contained and skipped cleanly without stalling scanner cycles, triggering unbounded MRF retry storms, or starving healthy duties across wide buckets (INV-6, INV-7).",
+            "Certified usage totals match independent S3 inventories after race convergence and cleanup releases all owned buckets and fleet leases with zero orphan residue (INV-5, INV-8)."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/validation_scanner_all_in_one/run_case.sh",
+            "topology": "all-in-one-4x4-rep2-tier"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-all-in-one-test.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "scanner.all-in-one.restart-and-recovery",
+          "source_status": "implemented",
+          "priority": "P1",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "journal",
+            "ssh"
+          ],
+          "assertions": [
+            "Rolling restarts of scanner leader and follower nodes mid-cycle preserve monotonic leader_epoch and scanner_cycle progression and resume from durable scanner checkpoints without lock timeout deadlocks (INV-6).",
+            "All six scanner responsibilities complete with zero lost writes, zero zombie resurrections, and intact WORM protections across the restart window (INV-2, INV-3, INV-4, INV-6).",
+            "Post-recovery usage reaches usage_value_state == certified matching independent paginated S3 inventories across all buckets and cleanup exits cleanly with zero orphan residue (INV-5, INV-8)."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/validation_scanner_all_in_one/run_case.sh",
+            "topology": "all-in-one-4x4-rep2-tier"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-all-in-one-test.sh"
+            ],
+            "case_ids": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "scanner-performance-gates",
+      "origin": "auto-testing",
+      "target_environments": [
+        "performance-4x4-dedicated",
+        "configured-endpoint"
+      ],
+      "required_capabilities": [
+        "dedicated-performance-fleet",
+        "warp",
+        "ssh-proc-telemetry",
+        "candidate-provenance"
+      ],
+      "cases": [
+        {
+          "id": "perf.scanner-impact-abba",
+          "source_status": "implemented",
+          "priority": "P0",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "ssh",
+            "prometheus"
+          ],
+          "assertions": [
+            "Interleaved A-B-C-C-B-A warp matrix across PUT, GET, MIXED, and LIST workloads retains Mode B/A throughput >= 0.98 and Mode C/A throughput >= 0.92 (warn < 0.95) with zero non-fault HTTP errors.",
+            "Tail latency ratios remain within preregistered media SLA bounds (P99 B/A <= 1.05, P99 C/A <= 1.15 flash / 1.25 hdd, P99.9 C/A <= 1.25 flash / 1.40 hdd) computed from raw warp samples.",
+            "Anti-vacuity and pacing proofs confirm all six ScannerWorkSource counters advance in Mode C, throttling wait/sleep events fire under foreground load, host CPU/RSS deltas remain within limits, and per-disk ScannerDiskIoBudgetStatus stays <= 1.15x configured budget."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/perf_gate/run_case.sh",
+            "matrix": "A-B-C-C-B-A"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-perf-gate.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "perf.scanner-speed-budget-compliance",
+          "source_status": "implemented",
+          "priority": "P0",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "ssh",
+            "prometheus"
+          ],
+          "assertions": [
+            "Scanner throughput increases strictly monotonically across RUSTFS_SCANNER_SPEED profiles (slowest < slow < default < fast < fastest).",
+            "Explicit per-disk IOPS and bytes/s budgets hold <= 1.15x compliance across ScannerDiskIoBudgetStatus and /proc/diskstats telemetry.",
+            "Under concurrent foreground load, default and slow speed profiles exhibit positive throttling ratios while keeping foreground P99 latency within SLA bounds."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/perf_gate/run_case.sh",
+            "profiles": [
+              "slowest",
+              "slow",
+              "default",
+              "fast",
+              "fastest"
+            ]
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-perf-gate.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "perf.scanner-soak-6h",
+          "source_status": "implemented",
+          "priority": "P1",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "ssh",
+            "prometheus"
+          ],
+          "assertions": [
+            "Six-hour continuous mixed workload with periodic all-six scanner perturbations maintains RSS linear regression slope <= 2.0 MiB/h and bounded file descriptors across all nodes.",
+            "Scanner cycle durations, queue depths, and late-vs-early foreground P99/P99.9 latencies exhibit no unbounded drift with zero non-fault foreground errors.",
+            "All six ScannerWorkSource duties advance continuously and all soak buckets finish with usage_value_state == certified and clean resource teardown."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/perf_gate/run_case.sh",
+            "durationHours": 6
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-perf-gate.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "perf.scanner-soak-24h",
+          "source_status": "implemented",
+          "priority": "P1",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "ssh",
+            "prometheus"
+          ],
+          "assertions": [
+            "Twenty-four-hour release soak with periodic all-six scanner perturbations maintains RSS linear regression slope <= 2.0 MiB/h and bounded file descriptors across all nodes.",
+            "Scanner cycle durations, queue depths, and late-vs-early foreground P99/P99.9 latencies exhibit no unbounded drift with zero non-fault foreground errors.",
+            "All six ScannerWorkSource duties advance continuously and all soak buckets finish with usage_value_state == certified and clean resource teardown."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/perf_gate/run_case.sh",
+            "durationHours": 24
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-perf-gate.sh"
+            ],
+            "case_ids": []
+          }
+        }
+      ]
     }
   ]
 }

@@ -1,0 +1,243 @@
+name: RustFS Scanner Soak and Weekly Matrix
+
+on:
+  workflow_call:
+    inputs:
+      chain_manifest:
+        description: Verified candidate and chain attempt from the chain driver
+        type: string
+        required: true
+      soak_mode:
+        description: Cadence lane to run (weekly or monthly)
+        type: string
+        required: false
+        default: weekly
+  schedule:
+    - cron: '0 2 * * 0'
+    - cron: '0 3 1 * *'
+  workflow_dispatch:
+    inputs:
+      soak_mode:
+        description: Cadence lane to execute (weekly = speed-budget + 6h soak + restart recovery; monthly = 24h soak)
+        type: choice
+        options:
+          - weekly
+          - monthly
+        default: weekly
+      package_url:
+        description: Direct .deb URL (nightly/R2). Defaults to the latest nightly deb.
+        required: false
+        type: string
+      media:
+        description: Target storage media class
+        type: choice
+        options:
+          - flash
+          - hdd
+        default: flash
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustfs-performance-suite
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUSTFS_ACCESS_KEY: ${{ secrets.RUSTFS_ACCESS_KEY }}
+  RUSTFS_SECRET_KEY: ${{ secrets.RUSTFS_SECRET_KEY }}
+  RUSTFS_NODES: ${{ secrets.RUSTFS_PERF_NODES || vars.RUSTFS_PERF_NODES || 'vm000 vm001 vm002 vm003' }}
+  RUSTFS_SSH_USER: ${{ secrets.RUSTFS_SSH_USER || vars.RUSTFS_SSH_USER || 'azureuser' }}
+  RUSTFS_NIGHTLY_PACKAGE_URL: ${{ vars.RUSTFS_NIGHTLY_PACKAGE_URL || 'https://dl.rustfs.com/artifacts/rustfs/packages/nightly/rustfs-nightly-latest.deb' }}
+  PF_TESTING_GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
+
+jobs:
+  scanner-soak:
+    runs-on: pf-testing
+    timeout-minutes: 1620
+    steps:
+      - name: Checkout auto-testing harness
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve soak cadence mode
+        id: mode
+        env:
+          INPUT_SOAK_MODE: ${{ inputs.soak_mode }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          set -euo pipefail
+          MODE="${INPUT_SOAK_MODE}"
+          if [ -z "${MODE}" ]; then
+            if [ "${EVENT_SCHEDULE}" = "0 3 1 * *" ]; then
+              MODE="monthly"
+            else
+              MODE="weekly"
+            fi
+          fi
+          if [ "${MODE}" = "monthly" ]; then
+            SUITE_ID="scanner-monthly-soak"
+            CASES="perf.scanner-soak-24h"
+          else
+            SUITE_ID="scanner-weekly-matrix"
+            CASES="perf.scanner-speed-budget-compliance,perf.scanner-soak-6h,scanner.all-in-one.restart-and-recovery"
+          fi
+          {
+            printf 'soak_mode=%s\n' "${MODE}"
+            printf 'suite_id=%s\n' "${SUITE_ID}"
+            printf 'cases=%s\n' "${CASES}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Initialize soak evidence
+        id: evidence
+        run: |
+          set -euo pipefail
+          umask 077
+          FUNCTIONAL_ARTIFACTS_DIR="${RUNNER_TEMP}/rustfs-scanner-soak-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p -- "${FUNCTIONAL_ARTIFACTS_DIR}" "${FUNCTIONAL_ARTIFACTS_DIR}-scratch"
+          {
+            printf 'FUNCTIONAL_ARTIFACTS_DIR=%s\n' "${FUNCTIONAL_ARTIFACTS_DIR}"
+            printf 'LOG_FILE=%s/suite.log\n' "${FUNCTIONAL_ARTIFACTS_DIR}"
+            printf 'REPORT_FILE=%s/report.md\n' "${FUNCTIONAL_ARTIFACTS_DIR}"
+            printf 'TMPDIR=%s-scratch\n' "${FUNCTIONAL_ARTIFACTS_DIR}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Bind functional candidate
+        id: chain
+        if: ${{ inputs.chain_manifest != '' }}
+        env:
+          CHAIN_MANIFEST: ${{ inputs.chain_manifest }}
+        run: python3 scripts/functional_chain_evidence.py consume
+
+      - name: Admit clean performance fleet
+        id: environment
+        timeout-minutes: 5
+        env:
+          FUNCTIONAL_ENVIRONMENT_RECEIPT: ${{ runner.temp }}/environment-scanner-soak.json
+          SUITE_ID: ${{ steps.mode.outputs.suite_id }}
+        run: python3 scripts/functional_environment.py enter --suite "${SUITE_ID}"
+
+      - name: Run weekly matrix or monthly 24h soak
+        id: test
+        timeout-minutes: 1560
+        continue-on-error: true
+        env:
+          SELECTED_CASES: ${{ steps.mode.outputs.cases }}
+          RUSTFS_PERF_GATE_PROFILE: weekly
+        run: |
+          set -euo pipefail
+          CANDIDATE_JSON="${FUNCTIONAL_ARTIFACTS_DIR}/candidate-manifest.json"
+          python3 - <<'PY' > "${CANDIDATE_JSON}"
+          import json, os
+          chain_raw = os.environ.get("CHAIN_MANIFEST", "")
+          if chain_raw:
+              manifest = json.loads(chain_raw)["candidate"]["manifest"]
+          else:
+              manifest = {
+                  "package_url": os.environ.get("RUSTFS_NIGHTLY_PACKAGE_URL", ""),
+                  "package_sha256": os.environ.get("PACKAGE_SHA256", "0" * 64),
+                  "source_sha": os.environ.get("GITHUB_SHA", "0" * 40),
+                  "binary_sha256": os.environ.get("BINARY_SHA256", "0" * 64),
+              }
+          print(json.dumps(manifest, indent=2))
+          PY
+          TESTING_COMMIT="$(git rev-parse HEAD)"
+          IFS=',' read -r -a CASE_LIST <<< "${SELECTED_CASES}"
+          OVERALL_RC=0
+          for case_id in "${CASE_LIST[@]}"; do
+            ./scripts/run_validation_case.sh \
+              "${case_id}" \
+              "${CANDIDATE_JSON}" \
+              "${TESTING_COMMIT}" \
+              "${FUNCTIONAL_ARTIFACTS_DIR}/run-${case_id}" 2>&1 | tee -a "${LOG_FILE}" || OVERALL_RC=1
+          done
+          exit "${OVERALL_RC}"
+
+      - name: Generate soak report
+        id: chain_report
+        if: ${{ always() && steps.evidence.outcome == 'success' }}
+        env:
+          SOAK_MODE: ${{ steps.mode.outputs.soak_mode }}
+        run: |
+          set -euo pipefail
+          {
+            echo "# RustFS Scanner Soak Report (${SOAK_MODE})"
+            echo ""
+            echo "| Case | Status | Assertions | Cleanup | Reason |"
+            echo "| --- | --- | --- | --- | --- |"
+            for report in "${FUNCTIONAL_ARTIFACTS_DIR}"/run-*/*/report.md; do
+              [ -f "${report}" ] || continue
+              grep -E '^\| (perf\.scanner-|scanner\.all-in-one\.)' "${report}" || true
+            done
+          } > "${REPORT_FILE}"
+          cat "${REPORT_FILE}" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload soak artifacts
+        if: ${{ always() && steps.evidence.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rustfs-scanner-soak-${{ steps.mode.outputs.soak_mode }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.FUNCTIONAL_ARTIFACTS_DIR }}
+          if-no-files-found: error
+
+      - name: Cleanup performance fleet (after)
+        id: environment_cleanup
+        timeout-minutes: 5
+        if: ${{ always() && steps.environment.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          ./rustfs_performance_test.sh --step 7 -y --log-file "${LOG_FILE:-/dev/null}" || true
+
+      - name: Release performance fleet lease
+        if: ${{ always() && steps.environment.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          FUNCTIONAL_ENVIRONMENT_RECEIPT: ${{ runner.temp }}/environment-scanner-soak.json
+          CLEANUP_OUTCOME: ${{ steps.environment_cleanup.outcome }}
+          SUITE_ID: ${{ steps.mode.outputs.suite_id }}
+        run: python3 scripts/functional_environment.py finish --suite "${SUITE_ID}" --cleanup-outcome "$CLEANUP_OUTCOME"
+
+      - name: Record chain evidence
+        id: chain_record
+        if: ${{ always() && inputs.chain_manifest != '' && steps.evidence.outcome == 'success' }}
+        env:
+          CHAIN_MANIFEST: ${{ inputs.chain_manifest }}
+          CHAIN_JOB_STATUS: ${{ job.status }}
+          CHAIN_TEST_OUTCOME: ${{ steps.test.outcome }}
+          CHAIN_REPORT_OUTCOME: ${{ steps.chain_report.outcome }}
+          SOAK_MODE: ${{ steps.mode.outputs.soak_mode }}
+        run: |
+          set -euo pipefail
+          if [ "${SOAK_MODE}" = "monthly" ]; then
+            python3 scripts/functional_chain_evidence.py record --suite scanner-monthly-soak \
+              --report "${REPORT_FILE}" \
+              --output "${RUNNER_TEMP}/chain-scanner-monthly-soak-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/scanner-monthly-soak.json"
+          else
+            python3 scripts/functional_chain_evidence.py record --suite scanner-weekly-matrix \
+              --report "${REPORT_FILE}" \
+              --output "${RUNNER_TEMP}/chain-scanner-weekly-matrix-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/scanner-weekly-matrix.json"
+          fi
+
+      - name: Upload chain evidence
+        if: ${{ always() && steps.chain_record.outputs.written == 'true' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: functional-chain-${{ steps.mode.outputs.suite_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/chain-${{ steps.mode.outputs.suite_id }}-${{ github.run_id }}-${{ github.run_attempt }}/${{ steps.mode.outputs.suite_id }}.json
+          if-no-files-found: error
+
+      - name: Enforce soak suite verdict
+        if: ${{ always() }}
+        env:
+          SUITE_OUTCOME: ${{ steps.test.outcome }}
+          REPORT_OUTCOME: ${{ steps.chain_report.outcome }}
+          SUITE_ID: ${{ steps.mode.outputs.suite_id }}
+        run: |
+          test "$SUITE_OUTCOME" = success
+          test "$REPORT_OUTCOME" = success
+          python3 scripts/functional_chain_evidence.py verify-report --suite "${SUITE_ID}" --report "${REPORT_FILE}"
