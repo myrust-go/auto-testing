@@ -122,7 +122,7 @@
     "test_validation_replication.py": "83e1b532e8a6a352c5e38de48799356157e1fad4f1f314ea8ad256fdecf942c5",
     "test_validation_scanner_usage.py": "e549bab36f5896844ff70ab6bf1d6b1825747e5cc5e9a5003a8336d70e8b8173",
     "rustfs-s3-compat-test.sh": "833e1a5a18b2f7501070584ccc2627f97264dcabf158c3de5928a0ec498f8e0e",
-    "rustfs-security-test.sh": "5a67b2907a23cf6c5104249a2f7b821c5b7ffcd3c75f82ca998bd58d6c355dc6",
+    "rustfs-security-test.sh": "0a9dc28f80bc944fe93a32adf75e909ef3cc5abfa4cfe26fe5731017b6960309",
     "rustfs-tier-test.sh": "c4f70f63e0c80ea23429cfd9af33a86ea192b5849518a3e706f2f7136d4c2c4d",
     "rustfs-storage-test.sh": "df708e771380c9a6a2a78484de242fcc295ea76d74ccaa91a8a83beb30d6a906",
     "rustfs-kms-test.sh": "9c4b532813fc35d4f059caadaf8d33d7f37360b443b830caa84448a8f22a7772",
