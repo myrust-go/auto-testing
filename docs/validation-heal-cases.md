@@ -1079,7 +1079,7 @@ Manually review after each item satisfies the design's common contract, that bra
 
 ### Docker regression for a held responsibility after object deletion
 
-Run `scripts/validation_heal/mrf_held_deleted_docker.sh <local-rustfs-image>` on a host with Docker, curl with SigV4 support, jq, and OpenSSL. The case uses three disposable nodes with three data directories per node and EC:3. It commits a degraded unversioned PUT, observes the matching responsibility enter `held_unverified_legacy`, then checks S3 HEAD, all nine storage directories, and the retained identity after DELETE. A targeted recheck must acknowledge the same identity as active and retained. The case then checks that the exact responsibility drains and stays drained across coordinator restart. See rustfs/rustfs#9825 and rustfs/backlog#3397.
+Run `scripts/validation_heal/mrf_held_deleted_docker.sh <local-rustfs-image>` on a host with Docker, curl with SigV4 support, jq, and OpenSSL. The case uses three disposable nodes with three data directories per node and EC:3. It commits a degraded unversioned PUT and observes the matching responsibility enter `held_unverified_legacy`. It deletes the object through a different peer and checks HEAD and all nine storage directories. The owner must automatically discharge the exact responsibility, with no operator action, and keep it discharged across coordinator restart. See rustfs/rustfs#9825 and rustfs/backlog#3397.
 
 <a id="E06"></a>
 
