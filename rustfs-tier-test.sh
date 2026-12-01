@@ -954,6 +954,13 @@ get_first_arn() {
   printf '%s' "${arn}"
 }
 
+get_mqtt_arn() {
+  local raw arn
+  raw="$(admin_api GET /rustfs/admin/v3/target/arns "")"
+  arn="$(printf '%s' "${raw}" | jq -r '.[] | select(test("mqtt"; "i")) | .' 2>/dev/null | head -1)"
+  printf '%s' "${arn}"
+}
+
 # ==================== Webhook receiver + MQTT subscriber (heal-local) ====================
 
 receiver_install() {
@@ -1175,8 +1182,10 @@ events_reset() {
 
 notify_count() { wc -l < "${NOTIFY_EVENTS}" 2>/dev/null || echo 0; }
 audit_count()  { wc -l < "${AUDIT_EVENTS}" 2>/dev/null || echo 0; }
+mqtt_count()   { wc -l < "${MQTT_EVENTS}" 2>/dev/null || echo 0; }
 notify_grep()  { grep -E "$1" "${NOTIFY_EVENTS}" 2>/dev/null | head -20; }
 audit_grep()   { grep -E "$1" "${AUDIT_EVENTS}" 2>/dev/null | head -20; }
+mqtt_grep()    { grep -E "$1" "${MQTT_EVENTS}" 2>/dev/null | head -20; }
 
 # Wait until the notify log contains at least n lines matching the pattern.
 wait_notify() {
@@ -1187,6 +1196,17 @@ wait_notify() {
   done
   echo "timed out waiting for notify events (want ${n} matching ${pattern}); have:"
   tail -5 "${NOTIFY_EVENTS}" 2>/dev/null | sed 's/^/    | /'
+  return 1
+}
+
+wait_mqtt() {
+  local n="$1" pattern="${2:-.}" waited=0
+  while [ "${waited}" -lt 300 ]; do
+    if [ "$(grep -cE "${pattern}" "${MQTT_EVENTS}" 2>/dev/null || true)" -ge "${n}" ]; then return 0; fi
+    sleep 2; waited=$((waited+2))
+  done
+  echo "timed out waiting for mqtt events (want ${n} matching ${pattern}); have:"
+  tail -5 "${MQTT_EVENTS}" 2>/dev/null | sed 's/^/    | /'
   return 1
 }
 
@@ -2444,37 +2464,80 @@ test_tier102() {
   # invalid credentials must be rejected by the connectivity check
   add_tier rustfs BADTIER "${TARGET_ENDPOINT}" "${TIER_BUCKET}" "wrong-key" "wrong-secret"
   if [ "${RC_CODE}" -eq 0 ]; then
-    echo "note: tier add with invalid credentials succeeded (no verify on add); removing"
-  else
-    printf '%s' "${RC_OUT}" | grep -qiE 'credential|verify|denied|invalid|401|403' || { echo "unexpected error for bad creds: ${RC_OUT}"; return 1; }
+    remove_tier BADTIER || true
+    echo "tier add with invalid credentials unexpectedly succeeded"
+    return 1
   fi
+  printf '%s' "${RC_OUT}" | grep -qiE 'credential|verify|denied|invalid|401|403' || { remove_tier BADTIER || true; echo "unexpected error for bad creds: ${RC_OUT}"; return 1; }
   # A failed tier add can leave a partial tier entry behind; clean it so later
   # tier mutations are not poisoned ("missing field prefix").
   remove_tier BADTIER || true
 }
 
 test_tier103() {
+  # Rotate to a genuinely distinct service account on the target cluster, verify
+  # the rotated credentials work for a real transition, then restore root creds.
+  local sa_body sa_code sa_ak sa_sk tier_body tier_code status=0
+  sa_body="$(API_ENDPOINT="${TARGET_ENDPOINT}" admin_api PUT /rustfs/admin/v3/add-service-accounts "" "{\"targetUser\":\"${ACCESS_KEY}\"}")"
+  sa_code="$(admin_api_code)"
+  [ "${sa_code}" = "200" ] || { echo "create rotated target service account failed (HTTP ${sa_code}): ${sa_body}"; return 1; }
+  sa_ak="$(printf '%s' "${sa_body}" | jq -r '.credentials.accessKey // empty')"
+  sa_sk="$(printf '%s' "${sa_body}" | jq -r '.credentials.secretKey // empty')"
+  if [ -z "${sa_ak}" ] || [ -z "${sa_sk}" ] || [ "${sa_ak}" = "${ACCESS_KEY}" ] || [ "${sa_sk}" = "${SECRET_KEY}" ]; then
+    echo "target service account did not return distinct credentials: ${sa_body}"
+    return 1
+  fi
+
+  rc_run ilm tier edit "${TIER_NAME}" local --access-key "${sa_ak}" --secret-key "${sa_sk}"
+  if ! assert_rc_ok; then
+    API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
+    return 1
+  fi
+  tier_body="$(admin_api GET "/rustfs/admin/v3/tier/${TIER_NAME}" "")"; tier_code="$(admin_api_code)"
+  if [ "${tier_code}" != "200" ] || ! printf '%s' "${tier_body}" | grep -qF "${sa_ak}"; then
+    echo "tier detail did not reflect rotated access key ${sa_ak} (HTTP ${tier_code}): ${tier_body}"
+    rc_run ilm tier edit "${TIER_NAME}" local --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}" || true
+    API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
+    return 1
+  fi
+
+  # verify the edited tier works end-to-end with the rotated credentials.
+  new_bucket "t103-b1" || status=1
+  if [ "${status}" -eq 0 ]; then
+    make_test_file ${TEST_TMP}/tier-f1 1048576
+    aws_run s3api put-object --bucket t103-b1 --key f1 --body ${TEST_TMP}/tier-f1
+    assert_aws_ok || status=1
+  fi
+  if [ "${status}" -eq 0 ]; then
+    rc_run ilm rule add local/t103-b1 --storage-class "${TIER_NAME}" --transition-days 0
+    assert_rc_ok || status=1
+  fi
+  if [ "${status}" -eq 0 ]; then
+    local out job
+    out="$(run_transition t103-b1)" || status=1
+    if [ "${status}" -eq 0 ]; then
+      job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
+      if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || status=1; fi
+    fi
+  fi
+  if [ "${status}" -eq 0 ]; then
+    local waited=0
+    while [ "${waited}" -lt 120 ]; do
+      aws_run s3api head-object --bucket t103-b1 --key f1
+      if printf '%s' "${AWS_OUT}" | grep -q "${TIER_NAME}"; then break; fi
+      sleep 3; waited=$((waited+3))
+    done
+    if [ "${waited}" -ge 120 ]; then
+      echo "object not transitioned after credential rotation: ${AWS_OUT}"
+      status=1
+    fi
+  fi
+  rm_bucket t103-b1 || true
+  # Restore root credentials on the shared tier and remove temporary target SA.
   rc_run ilm tier edit "${TIER_NAME}" local --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}"
-  assert_rc_ok || return 1
-  # verify the edited tier still works end-to-end via a transition.
-  new_bucket "t103-b1" || return 1
-  make_test_file ${TEST_TMP}/tier-f1 1048576
-  aws_run s3api put-object --bucket t103-b1 --key f1 --body ${TEST_TMP}/tier-f1
-  assert_aws_ok || return 1
-  rc_run ilm rule add local/t103-b1 --storage-class "${TIER_NAME}" --transition-days 0
-  assert_rc_ok || return 1
-  local out job
-  out="$(run_transition t103-b1)" || return 1
-  job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
-  if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || return 1; fi
-  local waited=0
-  while [ "${waited}" -lt 120 ]; do
-    aws_run s3api head-object --bucket t103-b1 --key f1
-    if printf '%s' "${AWS_OUT}" | grep -q "${TIER_NAME}"; then break; fi
-    sleep 3; waited=$((waited+3))
-  done
-  [ "${waited}" -lt 120 ] || { echo "object not transitioned after edit: ${AWS_OUT}"; return 1; }
-  rm_bucket t103-b1
+  assert_rc_ok || status=1
+  API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
+  return "${status}"
 }
 
 test_tier104() {
@@ -3030,6 +3093,21 @@ test_evt103() {
   notify_grep "ObjectCreated" | grep -q "evt103-b1" || { echo "event missing bucket: $(notify_grep 'ObjectCreated')"; return 1; }
   notify_grep "ObjectCreated" | grep -q "a/b.txt" || { echo "event missing key: $(notify_grep 'ObjectCreated')"; return 1; }
   notify_grep "ObjectCreated" | grep -qiE 'etag|size|region' || { echo "event missing fields: $(notify_grep 'ObjectCreated')"; return 1; }
+  # Also exercise live MQTT delivery when the MQTT broker/subscriber is active
+  if [ -z "${VALIDATION_CASE}" ]; then
+    local mqtt_arn
+    mqtt_arn="$(get_mqtt_arn)"
+    [ -n "${mqtt_arn}" ] || { echo "MQTT target ARN missing despite active MQTT broker"; rm_bucket evt103-b1; return 1; }
+    rc_run event add local/evt103-b1 "${mqtt_arn}" --event s3:ObjectCreated:*
+    assert_rc_ok || { rm_bucket evt103-b1; return 1; }
+    events_reset
+    aws_run s3api put-object --bucket evt103-b1 --key mqtt/c.txt --body ${TEST_TMP}/tier-f1
+    assert_aws_ok || { rm_bucket evt103-b1; return 1; }
+    aws_run s3api put-object --bucket evt103-b1 --key poke-mqtt-103 --body ${TEST_TMP}/tier-f1
+    assert_aws_ok || { rm_bucket evt103-b1; return 1; }
+    wait_mqtt 1 "evt103-b1" || { rm_bucket evt103-b1; return 1; }
+    mqtt_grep "evt103-b1" | grep -q "mqtt/c.txt" || { echo "MQTT event missing key mqtt/c.txt: $(mqtt_grep 'evt103-b1')"; rm_bucket evt103-b1; return 1; }
+  fi
   rm_bucket evt103-b1
 }
 
@@ -3354,17 +3432,27 @@ test_aud106() {
   events_reset
   make_test_file ${TEST_TMP}/tier-f1 65536
   aws_run s3api put-object --bucket aud106-b1 --key f1 --body ${TEST_TMP}/tier-f1
-  assert_aws_ok || return 1
-  sleep 3
-  # authorization headers must be redacted; target tokens must never appear
+  assert_aws_ok || { rm_bucket aud106-b1; return 1; }
+  # Exercise presigned GET so query-string X-Amz-Signature redaction is tested too.
+  local presigned_url presign_code
+  presigned_url="$(aws --endpoint-url "${ENDPOINT}" --region "${REGION}" s3 presign "s3://aud106-b1/f1" --expires-in 300)"
+  [ -n "${presigned_url}" ] || { echo "failed to generate presigned URL for aud106"; rm_bucket aud106-b1; return 1; }
+  presign_code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o /dev/null -w '%{http_code}' "${presigned_url}")" || presign_code="000"
+  [ "${presign_code}" = "200" ] || { echo "presigned GET returned HTTP ${presign_code}"; rm_bucket aud106-b1; return 1; }
+  wait_audit 2 "aud106-b1" || { rm_bucket aud106-b1; return 1; }
+  [ "$(audit_count)" -gt 0 ] || { echo "no audit events captured before redaction checks"; rm_bucket aud106-b1; return 1; }
+  # authorization headers, query signatures, and target tokens must be redacted
   if grep -qE '"authorization":"[^*]' "${AUDIT_EVENTS}" 2>/dev/null; then
-    echo "audit leaks raw authorization header:"; grep -oE '"authorization":"[^"]*"' "${AUDIT_EVENTS}" | head -2; return 1
+    echo "audit leaks raw authorization header:"; grep -oE '"authorization":"[^"]*"' "${AUDIT_EVENTS}" | head -2; rm_bucket aud106-b1; return 1
+  fi
+  if grep -qiE 'X-Amz-Signature=[0-9a-f]{16,}|"X-Amz-Signature"[[:space:]]*:[[:space:]]*"[0-9a-f]{16,}"' "${AUDIT_EVENTS}" 2>/dev/null; then
+    echo "audit leaks raw X-Amz-Signature:"; grep -iE 'X-Amz-Signature' "${AUDIT_EVENTS}" | head -2; rm_bucket aud106-b1; return 1
   fi
   if grep -q "${NOTIFY_TOKEN}\|${AUDIT_TOKEN}" "${AUDIT_EVENTS}" 2>/dev/null; then
-    echo "audit leaks target auth token"; return 1
+    echo "audit leaks target auth token"; rm_bucket aud106-b1; return 1
   fi
   if grep -qiE '"secretkey"[^:]*:[[:space:]]*"[^"*]' "${AUDIT_EVENTS}" 2>/dev/null; then
-    echo "audit may contain sensitive fields:"; grep -iE 'secret' "${AUDIT_EVENTS}" | head -3; return 1
+    echo "audit may contain sensitive fields:"; grep -iE 'secret' "${AUDIT_EVENTS}" | head -3; rm_bucket aud106-b1; return 1
   fi
   rm_bucket aud106-b1
 }

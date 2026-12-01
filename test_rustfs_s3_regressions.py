@@ -417,6 +417,93 @@ test_s3c1206
                       SCRIPT.read_text())
         self.assertIn('run_test S3C-212 "ReservedStorageNames"    test_s3c212', SCRIPT.read_text())
 
+    def test_audit_hardened_s3c_cases_enforce_strict_semantics(self):
+        # S3C-305: fails if server accepts out-of-order or small non-final part with 200 OK
+        def run_bash(body):
+            return subprocess.run(["bash", "-c", f'source "{SCRIPT}"\n' + body], capture_output=True, text=True, timeout=20)
+
+        s3c305_accept = run_bash('''
+make_test_file() { printf 'x' > "$1"; }
+aws_run() {
+  AWS_CODE=0; AWS_OUT='{}'
+  case "$2" in
+    create-multipart-upload) AWS_OUT='{"UploadId":"u1"}' ;;
+    upload-part) AWS_OUT='{"ETag":"\\"e1\\""}' ;;
+    get-object) printf 'xx' > "${@: -1}" ;;
+  esac
+}
+s3_signed_curl() {
+  printf '<CompleteMultipartUploadResult><Key>out-of-order</Key><ETag>"e"</ETag></CompleteMultipartUploadResult>' > "${TEST_TMP}/curl.out"
+  printf '200'
+}
+test_s3c305
+''')
+        self.assertNotEqual(s3c305_accept.returncode, 0)
+
+        # S3C-803: fails when PolicyStatus.IsPublic stays false after public policy
+        s3c803_false = run_bash('''
+aws_run() {
+  AWS_CODE=0
+  case "$2" in
+    get-bucket-policy-status) AWS_OUT='{"PolicyStatus":{"IsPublic":false}}' ;;
+    *) AWS_OUT='{}' ;;
+  esac
+}
+test_s3c803
+''')
+        self.assertNotEqual(s3c803_false.returncode, 0)
+
+        # S3C-1001: exercises skewed --amz-date and --tamper-signature (NOT --no-sign-request)
+        s3c1001_ok = run_bash('''
+make_test_file() { printf 'x' > "$1"; }
+aws_run() { AWS_CODE=0; AWS_OUT='{}'; }
+s3_signed_curl() {
+  if [[ "$*" == *"--amz-date"* ]]; then
+    printf '<Error><Code>RequestTimeTooSkewed</Code></Error>' > "${TEST_TMP}/curl.out"
+    printf '403'
+  elif [[ "$*" == *"--tamper-signature"* ]]; then
+    printf '<Error><Code>SignatureDoesNotMatch</Code></Error>' > "${TEST_TMP}/curl.out"
+    printf '403'
+  else
+    printf '200'
+  fi
+}
+test_s3c1001
+''')
+        self.assertEqual(s3c1001_ok.returncode, 0, s3c1001_ok.stdout + s3c1001_ok.stderr)
+
+        # S3C-1004: fails if valid SigV4 POST returns 403; passes on 204 + tampered 403
+        s3c1004_fail_403 = run_bash('''
+make_test_file() { printf 'hello' > "$1"; }
+aws_run() { AWS_CODE=0; AWS_OUT='{}'; }
+curl() { printf '403'; }
+test_s3c1004
+''')
+        self.assertNotEqual(s3c1004_fail_403.returncode, 0)
+
+        # S3C-1104: requires --checksum-mode ENABLED across PUT/HEAD/GET + corrupted checksum returns 400
+        s3c1104_ok = run_bash('''
+make_test_file() { printf 'hello' > "$1"; }
+aws_run() {
+  AWS_CODE=0; AWS_OUT='{}'
+  if [ "$2" = put-object ]; then
+    AWS_OUT='{"ChecksumCRC32":"c1==","ChecksumCRC32C":"c2==","ChecksumSHA1":"c3==","ChecksumSHA256":"c4==","ChecksumCRC64NVME":"abc123=="}'
+  elif [ "$2" = head-object ] && [[ "$*" == *"f-bad-sha256"* ]]; then
+    AWS_CODE=254; AWS_OUT='404 Not Found'
+  elif [ "$2" = head-object ] && [[ "$*" == *"--checksum-mode ENABLED"* ]]; then
+    AWS_OUT='{"ChecksumCRC32":"c1==","ChecksumCRC32C":"c2==","ChecksumSHA1":"c3==","ChecksumSHA256":"c4==","ChecksumCRC64NVME":"abc123=="}'
+  elif [ "$2" = get-object ] && [[ "$*" == *"--checksum-mode ENABLED"* ]]; then
+    cp "${TEST_TMP}/s3c-v" "${@: -1}"
+  fi
+}
+s3_signed_curl() {
+  printf '<Error><Code>BadDigest</Code></Error>' > "${TEST_TMP}/curl.out"
+  printf '400'
+}
+test_s3c1104
+''')
+        self.assertEqual(s3c1104_ok.returncode, 0, s3c1104_ok.stdout + s3c1104_ok.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

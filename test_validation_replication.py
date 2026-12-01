@@ -80,6 +80,44 @@ class ReplicationContractTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "truncated"):
             version_inventory({"IsTruncated": True}, key="object.txt")
 
+    def test_site_resync_fails_when_state_is_failed(self) -> None:
+        import importlib
+        import sys
+        import types
+        from unittest import mock
+
+        replication_dir = str(Path(__file__).resolve().parent / "scripts/validation_replication")
+        with mock.patch.object(sys, "path", [replication_dir] + list(sys.path)), \
+             mock.patch.dict(sys.modules):
+            for name in ("case_plan", "oracles", "rc_binary", "replication_metrics",
+                         "scripts.validation_replication.replication_behavior"):
+                sys.modules.pop(name, None)
+            rb = importlib.import_module("scripts.validation_replication.replication_behavior")
+
+            for states in (["failed"], ["running", "failed"]):
+                with self.subTest(states=states):
+                    behavior = rb.ReplicationHarness.__new__(rb.ReplicationHarness)
+                    behavior.site_a = types.SimpleNamespace(endpoint="http://site-a:9000")
+                    behavior.site_b = types.SimpleNamespace(endpoint="http://site-b:9000")
+                    behavior.site_info = lambda _site: {"sites": []}
+                    behavior.site_peer = lambda _info, _ep: {"name": "site-b"}
+                    behavior.save_json = lambda _cid, name, _data: name
+                    idx = {"n": 0}
+
+                    def fake_admin(_site, _method, _path, query="", payload=None):
+                        if query == "operation=start":
+                            return 200, {}, json.dumps({"id": "op-1"}).encode()
+                        if query == "operation=cancel":
+                            return 200, {}, json.dumps({"id": "op-1", "state": "cancelling"}).encode()
+                        state = states[min(idx["n"], len(states) - 1)]
+                        idx["n"] += 1
+                        return 200, {}, json.dumps({"id": "op-1", "state": state}).encode()
+
+                    behavior.admin_request = fake_admin
+                    behavior.wait_until = lambda _cid, _label, probe, **_kw: probe()[1]
+                    with self.assertRaisesRegex(AssertionError, "failed"):
+                        behavior.case_site_resync("site-replication.resync")
+
 
 if __name__ == "__main__":
     unittest.main()
