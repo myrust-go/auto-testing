@@ -678,7 +678,9 @@ else:
         f'SignedHeaders={signed_headers}, Signature={signature}'
     )
 url = args.endpoint + path + ('?' + canonical_query if canonical_query else '')
-command = ['curl', '-sS', '--max-time', '30', '-o', args.output, '-w', '%{http_code}']
+command = ['curl', '-sS', '--max-time', '30', '-D', args.output + '.hdr', '-o', args.output, '-w', '%{http_code}']
+if args.method == 'HEAD':
+    command.insert(1, '-I')
 for name, value in headers.items():
     command.extend(['-H', f'{name}: {value}'])
 if args.data:
@@ -2321,8 +2323,22 @@ test_s3c703() {
   assert_aws_ok || return 1
   aws_run s3api get-object-tagging --bucket "s3c703-b1" --key f
   printf '%s' "${AWS_OUT}" | jq -e '.TagSet[0] == {"Key":"k","Value":"v"}' >/dev/null || { echo "upload tagging mismatch: ${AWS_OUT}"; return 1; }
+  aws_run s3api get-object --bucket "s3c703-b1" --key f "${TEST_TMP}/s3c-got"
+  assert_aws_ok || return 1
+  printf '%s' "${AWS_OUT}" | jq -e '.TagCount == 1' >/dev/null || { echo "GetObject TagCount != 1: ${AWS_OUT}"; return 1; }
   aws_run s3api head-object --bucket "s3c703-b1" --key f
-  printf '%s' "${AWS_OUT}" | jq -e '.TagCount == 1' >/dev/null || { echo "TagCount != 1: ${AWS_OUT}"; return 1; }
+  assert_aws_ok || return 1
+  if printf '%s' "${AWS_OUT}" | jq -e 'has("TagCount")' >/dev/null 2>&1; then
+    printf '%s' "${AWS_OUT}" | jq -e '.TagCount == 1' >/dev/null \
+      || { echo "HeadObject TagCount != 1: ${AWS_OUT}"; return 1; }
+  else
+    # Older botocore (<1.38 / awscli <2.27) omits HeadObjectOutput.TagCount from JSON; verify raw header.
+    local code
+    code="$(s3_signed_curl HEAD "/s3c703-b1/f")"
+    [ "${code}" = "200" ] || { echo "HEAD /s3c703-b1/f returned ${code}"; return 1; }
+    grep -qiE '^x-amz-tagging-count:[[:space:]]*1[[:space:]]*$' "${TEST_TMP}/curl.out.hdr" \
+      || { echo "HEAD missing x-amz-tagging-count: 1: $(cat "${TEST_TMP}/curl.out.hdr")"; return 1; }
+  fi
   rm_bucket "s3c703-b1"
 }
 
