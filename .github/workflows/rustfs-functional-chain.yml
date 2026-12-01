@@ -325,26 +325,18 @@ jobs:
         run: python3 scripts/check_functional_runners.py smoke-testing
 
       - name: Probe performance fleet runner
-        if: ${{ contains(fromJSON(steps.selection.outputs.suites), 'performance') }}
+        if: ${{ contains(fromJSON(steps.selection.outputs.environments), 'performance-fleet') }}
         id: perf_probe
         env:
           GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
-          PERFORMANCE_OPTIONAL: ${{ contains(fromJSON(steps.selection.outputs.optional_suites), 'performance') }}
+          PERFORMANCE_OPTIONAL: ${{ contains(fromJSON(steps.selection.outputs.optional_suites), 'performance') || contains(fromJSON(steps.selection.outputs.optional_suites), 'scanner-perf-gate') || contains(fromJSON(steps.selection.outputs.optional_suites), 'scanner-weekly-matrix') || contains(fromJSON(steps.selection.outputs.optional_suites), 'scanner-monthly-soak') }}
         run: |
-          # TEMPORARY: the pf-testing environment is broken. The performance
-          # workflow policy is disabled, so Nightly does not select the suite
-          # and this probe does not run. The offline force remains as a
-          # backstop if the suite is selected again before the probe is
-          # restored. Restore the probe below once the environment is healthy,
-          # set the workflow policy back to active, and uncomment the
-          # performance job.
-          # if python3 scripts/check_functional_runners.py pf-testing; then
-          #   echo "performance_ready=online" >> "$GITHUB_OUTPUT"
-          # else
-          #   echo "performance_ready=offline" >> "$GITHUB_OUTPUT"
-          #   test "$PERFORMANCE_OPTIONAL" = true
-          # fi
-          echo "performance_ready=offline" >> "$GITHUB_OUTPUT"
+          if [ -n "${GH_TOKEN:-}" ] && python3 scripts/check_functional_runners.py pf-testing; then
+            echo "performance_ready=online" >> "$GITHUB_OUTPUT"
+          else
+            echo "performance_ready=offline" >> "$GITHUB_OUTPUT"
+            test "$PERFORMANCE_OPTIONAL" = true
+          fi
 
   validation:
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.validation_runner_inspect_only && inputs.validation_retain_evidence_run_id == '' && inputs.validation_package_sha == '' && (inputs.validation_case != '' || inputs.validation_tools_only || inputs.validation_native_tools || inputs.validation_shared_tools || inputs.validation_manager_tools || inputs.validation_cleanup_run_id != '' || inputs.validation_cleanup_retained_evidence) }}
@@ -437,13 +429,13 @@ jobs:
           PY
 
       - name: Prepare validation Python runtime
-        if: ${{ !inputs.validation_tools_only && (startsWith(inputs.validation_case, 'ilm.') || startsWith(inputs.validation_case, 'pool.') || startsWith(inputs.validation_case, 'bucket-replication.') || startsWith(inputs.validation_case, 'site-replication.') || startsWith(inputs.validation_case, 'heal.')) }}
+        if: ${{ !inputs.validation_tools_only && (startsWith(inputs.validation_case, 'ilm.') || startsWith(inputs.validation_case, 'pool.') || startsWith(inputs.validation_case, 'bucket-replication.') || startsWith(inputs.validation_case, 'site-replication.') || startsWith(inputs.validation_case, 'heal.') || startsWith(inputs.validation_case, 'scanner.all-in-one.') || startsWith(inputs.validation_case, 'perf.scanner-')) }}
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
 
       - name: Install validation Python client
-        if: ${{ !inputs.validation_tools_only && (startsWith(inputs.validation_case, 'ilm.') || startsWith(inputs.validation_case, 'pool.') || startsWith(inputs.validation_case, 'bucket-replication.') || startsWith(inputs.validation_case, 'site-replication.') || startsWith(inputs.validation_case, 'heal.')) }}
+        if: ${{ !inputs.validation_tools_only && (startsWith(inputs.validation_case, 'ilm.') || startsWith(inputs.validation_case, 'pool.') || startsWith(inputs.validation_case, 'bucket-replication.') || startsWith(inputs.validation_case, 'site-replication.') || startsWith(inputs.validation_case, 'heal.') || startsWith(inputs.validation_case, 'scanner.all-in-one.') || startsWith(inputs.validation_case, 'perf.scanner-')) }}
         run: |
           set -euo pipefail
           validation_python="${RUNNER_TEMP}/rustfs-validation-python-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -878,6 +870,40 @@ jobs:
       limit: 0
     secrets: inherit
 
+  scanner-all-in-one:
+    needs: [prepare, validation-cases]
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-all-in-one') }}
+    uses: ./.github/workflows/rustfs-scanner-all-in-one.yml
+    with:
+      chain_manifest: ${{ needs.prepare.outputs.manifest }}
+    secrets: inherit
+
+  scanner-perf-gate:
+    needs: [prepare]
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-perf-gate') && needs.prepare.outputs.performance_ready == 'online' }}
+    uses: ./.github/workflows/rustfs-scanner-perf-gate.yml
+    with:
+      chain_manifest: ${{ needs.prepare.outputs.manifest }}
+    secrets: inherit
+
+  scanner-weekly-matrix:
+    needs: [prepare, scanner-perf-gate]
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-weekly-matrix') && needs.prepare.outputs.performance_ready == 'online' }}
+    uses: ./.github/workflows/rustfs-scanner-soak.yml
+    with:
+      chain_manifest: ${{ needs.prepare.outputs.manifest }}
+      soak_mode: weekly
+    secrets: inherit
+
+  scanner-monthly-soak:
+    needs: [prepare, scanner-weekly-matrix]
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-monthly-soak') && needs.prepare.outputs.performance_ready == 'online' }}
+    uses: ./.github/workflows/rustfs-scanner-soak.yml
+    with:
+      chain_manifest: ${{ needs.prepare.outputs.manifest }}
+      soak_mode: monthly
+    secrets: inherit
+
   # TEMPORARY: pf-testing is broken, so Nightly does not schedule performance.
   # The suite stays registered with workflow policy "disabled". Restore this
   # job, add it back to complete-chain needs, set that policy to "active",
@@ -892,7 +918,7 @@ jobs:
 
   complete-chain:
     # performance stays commented out while pf-testing is broken.
-    needs: [prepare, upgrade, s3, kms, tier, storage, heal, pool, security, replication, fault-tolerance, table, validation-cases]
+    needs: [prepare, upgrade, s3, kms, tier, storage, heal, pool, security, replication, fault-tolerance, table, validation-cases, scanner-all-in-one, scanner-perf-gate, scanner-weekly-matrix, scanner-monthly-soak]
     if: ${{ always() && needs.prepare.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -914,11 +940,17 @@ jobs:
           CHAIN_MANIFEST: ${{ needs.prepare.outputs.manifest }}
           CHAIN_NEEDS: ${{ toJSON(needs) }}
           CHAIN_PLAN: ${{ needs.prepare.outputs.plan }}
-        run: >-
-          python3 scripts/functional_chain_evidence.py summarize
-          --allow-skipped "${{ contains(fromJSON(needs.prepare.outputs.optional_suites || '[]'), 'performance') && needs.prepare.outputs.performance_ready != 'online' && 'performance' || '' }}"
-          --directory "${RUNNER_TEMP}/chain-evidence"
-          --output "${RUNNER_TEMP}/chain-report.json"
+          PERF_READY: ${{ needs.prepare.outputs.performance_ready }}
+          OPTIONAL_SUITES: ${{ needs.prepare.outputs.optional_suites }}
+        run: |
+          ALLOW_SKIPPED=""
+          if [ "${PERF_READY}" != "online" ]; then
+            ALLOW_SKIPPED="$(python3 -c 'import json,os; print(",".join(json.loads(os.environ.get("OPTIONAL_SUITES") or "[]")))')"
+          fi
+          python3 scripts/functional_chain_evidence.py summarize \
+            --allow-skipped "${ALLOW_SKIPPED}" \
+            --directory "${RUNNER_TEMP}/chain-evidence" \
+            --output "${RUNNER_TEMP}/chain-report.json"
       - name: Retain chain report regardless of test verdict
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -934,11 +966,17 @@ jobs:
           CHAIN_MANIFEST: ${{ needs.prepare.outputs.manifest }}
           CHAIN_NEEDS: ${{ toJSON(needs) }}
           CHAIN_PLAN: ${{ needs.prepare.outputs.plan }}
-        run: >-
-          python3 scripts/functional_chain_evidence.py aggregate
-          --allow-skipped "${{ contains(fromJSON(needs.prepare.outputs.optional_suites || '[]'), 'performance') && needs.prepare.outputs.performance_ready != 'online' && 'performance' || '' }}"
-          --directory "${RUNNER_TEMP}/chain-evidence"
-          --output "${RUNNER_TEMP}/chain-complete.json"
+          PERF_READY: ${{ needs.prepare.outputs.performance_ready }}
+          OPTIONAL_SUITES: ${{ needs.prepare.outputs.optional_suites }}
+        run: |
+          ALLOW_SKIPPED=""
+          if [ "${PERF_READY}" != "online" ]; then
+            ALLOW_SKIPPED="$(python3 -c 'import json,os; print(",".join(json.loads(os.environ.get("OPTIONAL_SUITES") or "[]")))')"
+          fi
+          python3 scripts/functional_chain_evidence.py aggregate \
+            --allow-skipped "${ALLOW_SKIPPED}" \
+            --directory "${RUNNER_TEMP}/chain-evidence" \
+            --output "${RUNNER_TEMP}/chain-complete.json"
       - name: Upload complete-chain evidence
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

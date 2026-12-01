@@ -12,7 +12,7 @@
 #                        assert the expected outage
 #   M-<topo>EC<P>-rec    after restoring every node, reads/writes succeed
 #
-# 9 topologies x EC levels = 36 combinations, 300 cases. The full sweep runs
+# 10 topologies x EC levels = 38 combinations, 320 cases. The full sweep runs
 # 3-5 hours and is dispatched on demand (e.g. after a nightly chain goes
 # green), not nightly. Case ids and expectations come from product source
 # (default_parity_count, erasure set sizing) via rustfs/auto-testing.
@@ -125,15 +125,13 @@ jobs:
       - name: Run matrix sweep (topology x EC outage combinations)
         timeout-minutes: 350
         id: test
-        # No continue-on-error: an UNEXPECTED verdict (a probe that should
-        # fail by quorum math but passes, or vice versa) is the finding this
-        # sweep exists to surface, and the red run is the signal until matrix
-        # runs get backlog integration like the scenario suite has.
+        # Gate on every probe matching the quorum model, including known
+        # divergences. The report below still retains every verdict.
         env:
           MATRIX_EC: ${{ inputs.matrix_ec }}
         run: |
           set -euo pipefail
-          ARGS=(--matrix -y --package-url "${{ inputs.package_url || env.RUSTFS_NIGHTLY_PACKAGE_URL }}" --log-file "${LOG_FILE}" --results-file "${RESULTS_FILE}")
+          ARGS=(--matrix --strict -y --package-url "${{ inputs.package_url || env.RUSTFS_NIGHTLY_PACKAGE_URL }}" --log-file "${LOG_FILE}" --results-file "${RESULTS_FILE}")
           if [ -n "${{ inputs.matrix_topo }}" ]; then
             # Trailing value form: consumed as `--matrix-topo <topo> [ec]`.
             ARGS+=(--matrix-topo "${{ inputs.matrix_topo }}")
@@ -172,12 +170,12 @@ jobs:
           } > "${REPORT_FILE}"
           cat "${REPORT_FILE}" >> "${GITHUB_STEP_SUMMARY}"
 
-          # An unfiltered sweep must land exactly 300 cases (36 topology x EC
+          # An unfiltered sweep must land exactly 320 cases (38 topology x EC
           # combinations at 2*(nodes+1) cases each); filtered sweeps are held
           # to internal consistency. Missing/harness-error rows always fail.
           EXPECTED_TOTAL=""
           if [ -z "${{ inputs.matrix_topo }}" ] && [ -z "${MATRIX_EC}" ]; then
-            EXPECTED_TOTAL=300
+            EXPECTED_TOTAL=320
           fi
           jq -e --arg testing_sha "${AUTO_TESTING_SHA}" --argjson expected_total "${EXPECTED_TOTAL:-null}" '
             .schema_version == 1 and

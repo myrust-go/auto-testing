@@ -1260,7 +1260,7 @@
             "s3-api"
           ],
           "assertions": [
-            "Cover 0-byte and 1-byte objects, page/inline/EC block boundaries ±1, and large objects",
+            "Cover 0-byte and 1-byte objects, page/inline/EC block boundaries \u00b11, and large objects",
             "Inject only after each actual storage form is confirmed; length, SHA-256, ETag, HEAD/LIST, and boundary Range are correct, with no assumed threshold."
           ],
           "probes": {
@@ -4149,6 +4149,88 @@
   ],
   "local_modules": [
     {
+      "id": "pool-hot-reload-regressions",
+      "origin": "auto-testing",
+      "target_environments": [
+        "multi-pool-cluster"
+      ],
+      "required_capabilities": [
+        "multi-pool",
+        "admin-api"
+      ],
+      "cases": [
+        {
+          "id": "pool.hot-reload-expand",
+          "source_status": "implemented",
+          "priority": "P0",
+          "channels": [
+            "admin-api",
+            "s3-api"
+          ],
+          "assertions": [
+            "Cluster enters expand maintenance mode with active configuration locked in memory while S3 reads and writes continue uninterrupted.",
+            "Config check and preflight APIs validate the expanded pool geometry, erasure stripes, disk formats, and peer readiness before reload.",
+            "Exiting maintenance mode with apply=true hot-reloads the expanded topology without restarting the process (PID preserved, generation incremented, pool count expanded) and preserves all existing objects."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs_pool_expand.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "pool.hot-reload-decommission",
+          "source_status": "implemented",
+          "priority": "P0",
+          "channels": [
+            "admin-api",
+            "s3-api"
+          ],
+          "assertions": [
+            "After pool decommission completes, entering decommission maintenance mode locks active configuration in memory without interrupting traffic.",
+            "Config check and preflight APIs confirm the drained pool can be safely removed and surviving erasure sets hold quorum.",
+            "Exiting maintenance mode with apply=true hot-reloads the surviving pool topology without restarting the process (PID preserved, retired pool removed, migrated objects checksum-correct)."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs_pool_expand.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "pool.hot-reload-negative-guards",
+          "source_status": "implemented",
+          "priority": "P1",
+          "channels": [
+            "admin-api",
+            "s3-api"
+          ],
+          "assertions": [
+            "Config check and preflight reject malformed volume specs, duplicate endpoints, and attempts to remove an active un-decommissioned pool.",
+            "Rebalance start is rejected while pool maintenance mode is active, and reload fails closed on failed preflight without altering live pools.",
+            "Exiting maintenance mode with apply=false unlocks the cluster cleanly while keeping the locked topology and all objects untouched."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs_pool_expand.sh"
+            ],
+            "case_ids": []
+          }
+        }
+      ]
+    },
+    {
       "id": "ilm-regressions",
       "origin": "auto-testing",
       "target_environments": [
@@ -4165,7 +4247,10 @@
           "id": "ilm.worm-expiration",
           "source_status": "procedure-ready",
           "priority": "P0",
-          "channels": ["s3-api", "rc"],
+          "channels": [
+            "s3-api",
+            "rc"
+          ],
           "assertions": [
             "Current and historical versions under legal hold retain their exact identities and original data while matching unlocked controls expire and the scanner completes new cycles.",
             "After the holds are released, current expiration creates one latest delete marker and historical expiration removes only the previously held historical version."
@@ -4174,15 +4259,23 @@
             "executionMode": "configured-endpoint"
           },
           "reuse_candidates": {
-            "suites": ["rustfs-storage-test.sh", "rustfs-s3-compat-test.sh"],
-            "case_ids": ["S3C-605"]
+            "suites": [
+              "rustfs-storage-test.sh",
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-605"
+            ]
           }
         },
         {
           "id": "ilm.immediate-transition-and-restore",
           "source_status": "procedure-ready",
           "priority": "P1",
-          "channels": ["s3-api", "rc"],
+          "channels": [
+            "s3-api",
+            "rc"
+          ],
           "assertions": [
             "After restarting the empty source with the scanner disabled and a zero-day rule persisted, a matching PUT reaches the dedicated remote tier without a manual transition job.",
             "RestoreObject completes for the transitioned object and the restored bytes match the original upload."
@@ -4191,8 +4284,13 @@
             "executionMode": "configured-endpoint"
           },
           "reuse_candidates": {
-            "suites": ["rustfs-storage-test.sh", "rustfs-tier-test.sh"],
-            "case_ids": ["TIER-107"]
+            "suites": [
+              "rustfs-storage-test.sh",
+              "rustfs-tier-test.sh"
+            ],
+            "case_ids": [
+              "TIER-107"
+            ]
           }
         }
       ]
@@ -8846,7 +8944,8 @@
           ],
           "assertions": [
             "EVT-106 executes the existing isolated procedure from rustfs-tier-test.sh.",
-            "The procedure retains its original response assertions, cleanup handling, and failure evidence."
+            "An unreadable webhook queue file stays queued while other events are delivered.",
+            "Restoring file permissions lets the original event replay without a service restart or another write."
           ],
           "probes": {
             "sourceCase": "EVT-106",
@@ -9588,6 +9687,34 @@
             ],
             "case_ids": [
               "STOR-136"
+            ]
+          }
+        },
+        {
+          "id": "source-procedure.storage.stor-137",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api",
+            "admin-api"
+          ],
+          "assertions": [
+            "A warm v1 PUT on the four-node fleet acquires the bucket ledger for admission, the commit marker, and settlement exactly once each, correlated by the S3 request ID.",
+            "Record all response statuses and RustFS error causes from 64 concurrent single PUTs of 32 MiB each with ample quota. The burst must make progress and return only HTTP 200 or 503.",
+            "A separate one-byte hard quota admits exactly one byte and rejects a subsequent positive-growth PUT without publishing the second object."
+          ],
+          "probes": {
+            "sourceCase": "STOR-137",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-storage-test.sh",
+            "topology": "multi-4x4"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-storage-test.sh"
+            ],
+            "case_ids": [
+              "STOR-137"
             ]
           }
         },
@@ -11761,6 +11888,236 @@
             "case_ids": [
               "UPG-110"
             ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "scanner-all-in-one",
+      "origin": "auto-testing",
+      "target_environments": [
+        "all-in-one-4x4-rep2-tier",
+        "smoke-single-4disk",
+        "configured-endpoint"
+      ],
+      "required_capabilities": [
+        "explicit-endpoint",
+        "candidate-provenance",
+        "all-6-scanner-duties"
+      ],
+      "cases": [
+        {
+          "id": "scanner.all-in-one.steady-convergence",
+          "source_status": "implemented",
+          "priority": "P0",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "journal",
+            "ssh"
+          ],
+          "assertions": [
+            "All six ScannerWorkSource duties (usage, lifecycle, bucket_replication, site_replication, heal, bitrot) execute concurrently on the all-in-one topology with positive checked and queued/executed deltas and zero post-recovery missed or failed counts (INV-6).",
+            "WORM-protected versions (COMPLIANCE, GOVERNANCE, and LegalHold=ON) survive concurrent ILM expiration, quota eviction, replication deletes, and heal with intact SHA-256 payloads (INV-3).",
+            "Autonomous scanner deep scan discovers and heals cold shard bitrot and degraded-write MRF debt with correlated rustfs::scanner scan_mode=Deep and source=scanner journal evidence, and without propagating corrupt bytes to remote tier or replication peers (INV-1).",
+            "After quiescence and a fenced scanner cycle, every bucket reaches usage_value_state == certified with exact object, version, delete-marker, and logical-byte counts matching independent paginated S3 inventories (INV-5).",
+            "Suite cleanup removes all owned buckets, leaves zero orphan residue, and releases the functional environment lease cleanly (INV-8)."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/validation_scanner_all_in_one/run_case.sh",
+            "topology": "all-in-one-4x4-rep2-tier"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-all-in-one-test.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "scanner.all-in-one.cross-feature-races",
+          "source_status": "implemented",
+          "priority": "P0",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "journal",
+            "ssh"
+          ],
+          "assertions": [
+            "Cold objects with injected shard bitrot that trigger ILM transition or bucket/site replication are reconstructed before propagation so remote tier and peer sites receive byte-identical SHA-256 payloads (INV-1).",
+            "Objects and versions expired by ILM or deleted during an offline-node window never resurrect after node rejoin, MRF replay, read-repair, or site-replication resync, and bidirectional replication exhibits zero queues stuck or replication loops (INV-2, INV-4).",
+            "Objects corrupted beyond parity redundancy are contained and skipped cleanly without stalling scanner cycles, triggering unbounded MRF retry storms, or starving healthy duties across wide buckets (INV-6, INV-7).",
+            "Certified usage totals match independent S3 inventories after race convergence and cleanup releases all owned buckets and fleet leases with zero orphan residue (INV-5, INV-8)."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/validation_scanner_all_in_one/run_case.sh",
+            "topology": "all-in-one-4x4-rep2-tier"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-all-in-one-test.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "scanner.all-in-one.restart-and-recovery",
+          "source_status": "implemented",
+          "priority": "P1",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "journal",
+            "ssh"
+          ],
+          "assertions": [
+            "Rolling restarts of scanner leader and follower nodes mid-cycle preserve monotonic leader_epoch and scanner_cycle progression and resume from durable scanner checkpoints without lock timeout deadlocks (INV-6).",
+            "All six scanner responsibilities complete with zero lost writes, zero zombie resurrections, and intact WORM protections across the restart window (INV-2, INV-3, INV-4, INV-6).",
+            "Post-recovery usage reaches usage_value_state == certified matching independent paginated S3 inventories across all buckets and cleanup exits cleanly with zero orphan residue (INV-5, INV-8)."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/validation_scanner_all_in_one/run_case.sh",
+            "topology": "all-in-one-4x4-rep2-tier"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-all-in-one-test.sh"
+            ],
+            "case_ids": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "scanner-performance-gates",
+      "origin": "auto-testing",
+      "target_environments": [
+        "performance-4x4-dedicated",
+        "configured-endpoint"
+      ],
+      "required_capabilities": [
+        "dedicated-performance-fleet",
+        "warp",
+        "ssh-proc-telemetry",
+        "candidate-provenance"
+      ],
+      "cases": [
+        {
+          "id": "perf.scanner-impact-abba",
+          "source_status": "implemented",
+          "priority": "P0",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "ssh",
+            "prometheus"
+          ],
+          "assertions": [
+            "Interleaved A-B-C-C-B-A warp matrix across PUT, GET, MIXED, and LIST workloads retains Mode B/A throughput >= 0.98 and Mode C/A throughput >= 0.92 (warn < 0.95) with zero non-fault HTTP errors.",
+            "Tail latency ratios remain within preregistered media SLA bounds (P99 B/A <= 1.05, P99 C/A <= 1.15 flash / 1.25 hdd, P99.9 C/A <= 1.25 flash / 1.40 hdd) computed from raw warp samples.",
+            "Anti-vacuity and pacing proofs confirm all six ScannerWorkSource counters advance in Mode C, throttling wait/sleep events fire under foreground load, host CPU/RSS deltas remain within limits, and per-disk ScannerDiskIoBudgetStatus stays <= 1.15x configured budget."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/perf_gate/run_case.sh",
+            "matrix": "A-B-C-C-B-A"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-perf-gate.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "perf.scanner-speed-budget-compliance",
+          "source_status": "implemented",
+          "priority": "P0",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "ssh",
+            "prometheus"
+          ],
+          "assertions": [
+            "Scanner throughput increases strictly monotonically across RUSTFS_SCANNER_SPEED profiles (slowest < slow < default < fast < fastest).",
+            "Explicit per-disk IOPS and bytes/s budgets hold <= 1.15x compliance across ScannerDiskIoBudgetStatus and /proc/diskstats telemetry.",
+            "Under concurrent foreground load, default and slow speed profiles exhibit positive throttling ratios while keeping foreground P99 latency within SLA bounds."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/perf_gate/run_case.sh",
+            "profiles": [
+              "slowest",
+              "slow",
+              "default",
+              "fast",
+              "fastest"
+            ]
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-perf-gate.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "perf.scanner-soak-6h",
+          "source_status": "implemented",
+          "priority": "P1",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "ssh",
+            "prometheus"
+          ],
+          "assertions": [
+            "Six-hour continuous mixed workload with periodic all-six scanner perturbations maintains RSS linear regression slope <= 2.0 MiB/h and bounded file descriptors across all nodes.",
+            "Scanner cycle durations, queue depths, and late-vs-early foreground P99/P99.9 latencies exhibit no unbounded drift with zero non-fault foreground errors.",
+            "All six ScannerWorkSource duties advance continuously and all soak buckets finish with usage_value_state == certified and clean resource teardown."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/perf_gate/run_case.sh",
+            "durationHours": 6
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-perf-gate.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "perf.scanner-soak-24h",
+          "source_status": "implemented",
+          "priority": "P1",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "ssh",
+            "prometheus"
+          ],
+          "assertions": [
+            "Twenty-four-hour release soak with periodic all-six scanner perturbations maintains RSS linear regression slope <= 2.0 MiB/h and bounded file descriptors across all nodes.",
+            "Scanner cycle durations, queue depths, and late-vs-early foreground P99/P99.9 latencies exhibit no unbounded drift with zero non-fault foreground errors.",
+            "All six ScannerWorkSource duties advance continuously and all soak buckets finish with usage_value_state == certified and clean resource teardown."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/perf_gate/run_case.sh",
+            "durationHours": 24
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-perf-gate.sh"
+            ],
+            "case_ids": []
           }
         }
       ]

@@ -86,6 +86,33 @@ per-key failures, request ids, GET results and residue before/after cleanup.
 Cleanup runs in `finally`; an incomplete cleanup aborts the remaining cases.
 The caller must hold the environment's test lock throughout this probe.
 
+Set `WARP_BUDGET_FILE` to compare measured throughput and p99 latency against
+limits approved for a candidate workload. Supply an entry for each selected
+`method/size`. Each entry requires `min_obj_per_s` and the relevant
+`max_get_p99_ms` or `max_put_p99_ms`. Mixed rounds require both p99 limits.
+Mixed output includes separate GET and PUT p50, p90 and p99. A missing or
+exceeded budget fails the affected run. The runner retains the supplied budget
+with its artifacts and reuses it for `--parse-only`. An invocation without a
+budget reports execution and captures metrics. Run the fleet wrapper
+`rustfs_performance_test.sh` with `RUSTFS_WARP_BUDGET_FILE` and a package
+SHA-256 to verify the direct Warp targets and running services before and
+after measurement. When a dispatch input or chain manifest supplies the package
+SHA-256, the performance workflow applies the `RUSTFS_WARP_BUDGET_JSON`
+repository variable and retains both candidate receipts. Runs without a
+package SHA-256 report metrics only.
+
+### In-place upgrade observation
+
+`rustfs-upgrade-test.sh` records sampled baseline reads and write/readbacks
+during package installation and service restart in `upgrade-observations.tsv`.
+Use `--require-upgrade-availability --sha256-to <digest>` to require successful
+samples and compare the binary of each running service with its verified
+candidate package. The strict check requires at least two complete samples. Set
+`RUSTFS_UPGRADE_PROBE_TIMEOUT_SECONDS` to adjust the per-request deadline
+(default 15 seconds).
+A pass covers sampled I/O during this installation. Mixed-version compatibility,
+uninterrupted availability between samples and rollback need dedicated runs.
+
 ## UploadPart client-read timeout
 
 Run the `upload-part-client-read-timeout` case with `python3 scripts/s3_upload_part_timeout.py --rustfs-bin /absolute/path/to/rustfs` with Python 3 and `boto3>=1.36,<2`. The runner starts one RustFS process on loopback with a temporary volume and a two-second request-body idle timeout. A signed UploadPart sends a prefix and keeps the connection open until the server answers HTTP 400 with S3 code `RequestTimeout`. A complete HTTP request carrying fewer S3 bytes than declared must return HTTP 400 with `IncompleteBody`. ListParts checks that the timeout left the slot empty and the short overwrite preserved the retry's ETag and size. Completing the upload and reading the object verifies the retry bytes.
@@ -107,6 +134,14 @@ The S3 script tests run the same live case when `RUSTFS_BIN` points to a candida
 ## MRF long-root refresh compatibility
 
 Run `python3 scripts/mrf_long_root_refresh.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and boto3. The `admin.mrf-long-root-refresh` case starts a four-disk instance with a 257-byte root access key, seeds a committed unbound MRF snapshot, verifies that `POST /rustfs/admin/v4/heal/mrf/responsibilities/actions` `refresh` returns 200 `refreshed`, and checks that `acceptUnverifiedRisk` still caps persisted operator identities at 256 bytes.
+
+## Admin heal timeout follow-up admission
+
+Run `python3 scripts/heal_timeout_followup.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ (stdlib only). The `admin.heal-timeout-followup` case starts a four-disk instance with `RUSTFS_HEAL_TASK_TIMEOUT_SECS=0`, confirms a non-`forceStart` cluster heal terminates as `stopped` (`aborted`/`deadline`) and retires its pending `root-heal-<token>.json` into a durable `Timeout` terminal receipt, checks that a follow-up non-`forceStart` admin heal returns HTTP 200 instead of HTTP 409 `already_running`, and then restarts the same volume with `RUSTFS_HEAL_TASK_TIMEOUT_SECS=60` to verify the timed-out receipt survives restart while a fresh non-`forceStart` heal finishes cleanly. Run `python3 -B -m unittest test_heal_timeout_followup.py` to check the SigV4 query signing, response verifiers, and journal checks without a RustFS binary.
+
+## Scanner prefix usage cache invalidation
+
+Run `python3 scripts/scanner_prefix_usage_invalidation.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ (stdlib only). The `scanner.prefix-usage-invalidation` case starts a four-disk scanner-enabled instance, warms the 30-second prefix usage cache on `GET /rustfs/admin/v3/usage/{bucket}?prefix=alpha/`, mutates `alpha/` with PUT and DELETE, waits on `/rustfs/admin/v3/datausageinfo` for each certified scanner cycle without touching the prefix cache, checks that concurrent readers converge well within the 30-second cache TTL without regressing to stale cached values, and verifies unrelated sibling prefixes stay exact. Run `python3 -B -m unittest test_scanner_prefix_usage_invalidation.py` to check the response and monotonicity verifiers without a RustFS binary.
 
 ## Strict SSE contract cases
 

@@ -11,6 +11,8 @@
 | S3C-1306 BulkDeleteUnderGetLoad | 三种版本状态，共 3 项；默认 32 个读取工作线程和 1000 键删除 | 所有线程先成功读取控制对象；并发负载期间读取字节保持一致；一次批删无错误、无当前对象残留；所有传入端点均验证结果。 |
 | S3C-1307 BulkDeleteWriteRecovery | 三种版本状态，共 3 项；默认 32 个有限写入线程、一个热点键和 127 个其他键，热点键在批删输入中重复 16 次 | 原始请求及负载无错误、其他键删除；竞争结束时热点值不存在或为完整已写入值，各端点视图一致；随后同键 PUT、各端点 GET、DELETE 及其他键重试成功，最终无当前对象残留。 |
 
+S3C-214 和 S3C-1307 对版本化热点键逐条校验 16 个删除标记应答。负载结束后、恢复操作前，从每个端点分页读取该键的版本清单，并核对应答中的标记 ID。多条应答可以指向同一个已持久化的标记。版本暂停时，竞争中的 PUT 可以用 `null` 数据版本替换 `null` 标记，证据会将这种结果记录为 `null_data_after_overlap`。
+
 默认每个拓扑执行 24 个子场景，全量 S3 套件的三个拓扑共执行 72 个子场景。对象体为 128 KiB，最大单批种子数据约 125 MiB，不复用压测中的历史大桶。每个子场景使用新建的独立桶，清理显式移除对象版本、删除标记及未完成分片上传，再检查没有残留并删除桶。不会删除其他桶、修改节点配置或注入环境故障。
 
 原始批删只发起一次请求，SDK 自动重试关闭。HTTP 200 的 `DeleteResult/Errors` 是失败；顶层 HTTP 503 响应数和逐对象 `ServiceUnavailable` 条目数分别记录，不能互相换算。恢复或清理重试成功不会覆盖原始失败，清理曾出现错误的子场景也保持 FAIL。一次调用中清理最终失败或中断时，该调用的后续子场景记录 NOT_RUN，保留责任与证据；全量拓扑套件其他独立用例沿用原有调度。
@@ -59,6 +61,15 @@ python3 scripts/s3_bulk_delete_regressions.py --endpoint "$S3_ENDPOINT" \
 ```
 
 The topology entry point accepts `--bulk-delete-profile`, `--bulk-delete-key-shape` and `--bulk-delete-key-bytes` for S3C-213 and S3C-1306. The standalone runner also accepts `--mode off|on|suspended` (repeatable). Each run creates new receipt-owned buckets. Supply a new results directory even when repeating the same settings.
+
+When selecting only S3C-1307, use `--batch-sizes` to exercise one or more distinct-key counts. This example runs the enabled-versioning fixture separately at 32 and 128 keys.
+
+```bash
+python3 scripts/s3_bulk_delete_regressions.py --endpoint "$S3_ENDPOINT" \
+  --case S3C-1307 --mode on --batch-sizes 32,128 --result-dir "$results/write-sizes"
+```
+
+The default S3C-1307 run uses 128 distinct keys. Each request repeats the hot key 16 times, so the maximum is 985 distinct keys for 1,000 request entries. In a multi-case run, explicit sizes apply to S3C-213 and the other cases keep their usual counts. `summary.json` records the explicit sizes and the actual planned case counts. Per-case results include the observed seed inventory and the number of entries in the delete request.
 
 每个子场景保留 `result.json`、`s3-events.jsonl` 和 `bucket.s3.json`。结果包含第一失败阶段、后续失败列表、各阶段耗时、请求 ID、SDK 重试次数、各阶段 HTTP 503 响应数、逐对象错误条目、内容校验和清理结果。`summary.json` 和中文 `summary.md` 汇总全部计划子场景及未执行项。结果目录必须全新，禁止用后续运行覆盖原始证据。
 

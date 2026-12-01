@@ -284,6 +284,90 @@
       "inputs": [
         "chain_manifest"
       ]
+    },
+    {
+      "id": "scanner-all-in-one",
+      "workflow": ".github/workflows/rustfs-scanner-all-in-one.yml",
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "events": [
+        "workflow_call",
+        "workflow_dispatch"
+      ],
+      "dependencies": [],
+      "environment": "functional-fleet",
+      "resource_lock": "rustfs-shared-functional-tests-v2",
+      "owner": "@overtrue",
+      "required": true,
+      "optional_reason": null,
+      "evidence": "functional-chain-scanner-all-in-one-{run_id}-{attempt}",
+      "inputs": [
+        "chain_manifest"
+      ]
+    },
+    {
+      "id": "scanner-perf-gate",
+      "workflow": ".github/workflows/rustfs-scanner-perf-gate.yml",
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "events": [
+        "workflow_call",
+        "workflow_dispatch"
+      ],
+      "dependencies": [],
+      "environment": "performance-fleet",
+      "resource_lock": "rustfs-performance-suite",
+      "owner": "@overtrue",
+      "required": false,
+      "optional_reason": "Runs on the dedicated performance-fleet (pf-testing) runner; skipped when the performance runner is offline.",
+      "evidence": "functional-chain-scanner-perf-gate-{run_id}-{attempt}",
+      "inputs": [
+        "chain_manifest"
+      ]
+    },
+    {
+      "id": "scanner-weekly-matrix",
+      "workflow": ".github/workflows/rustfs-scanner-soak.yml",
+      "cadence": "weekly",
+      "timezone": "UTC",
+      "events": [
+        "workflow_call",
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "dependencies": [],
+      "environment": "performance-fleet",
+      "resource_lock": "rustfs-performance-suite",
+      "owner": "@overtrue",
+      "required": false,
+      "optional_reason": "Weekly full speed-budget sweep, 6h soak, and restart recovery on the dedicated performance fleet; skipped when offline.",
+      "evidence": "functional-chain-scanner-weekly-matrix-{run_id}-{attempt}",
+      "inputs": [
+        "chain_manifest",
+        "soak_mode"
+      ]
+    },
+    {
+      "id": "scanner-monthly-soak",
+      "workflow": ".github/workflows/rustfs-scanner-soak.yml",
+      "cadence": "monthly",
+      "timezone": "UTC",
+      "events": [
+        "workflow_call",
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "dependencies": [],
+      "environment": "performance-fleet",
+      "resource_lock": "rustfs-performance-suite",
+      "owner": "@overtrue",
+      "required": false,
+      "optional_reason": "Monthly 24h release soak gate on the dedicated performance fleet; skipped when offline.",
+      "evidence": "functional-chain-scanner-monthly-soak-{run_id}-{attempt}",
+      "inputs": [
+        "chain_manifest",
+        "soak_mode"
+      ]
     }
   ],
   "workflows": [
@@ -635,6 +719,73 @@
       "result_owner": "rustfs-functional-chain.yml",
       "disposition": "reusable suite and isolated manual entry; repository_dispatch relay retired",
       "origin": "baseline"
+    },
+    {
+      "workflow": ".github/workflows/rustfs-scanner-all-in-one.yml",
+      "name": "RustFS Scanner All-in-One",
+      "roles": [
+        "manual"
+      ],
+      "events": [
+        "workflow_call",
+        "workflow_dispatch"
+      ],
+      "cadence": "event",
+      "timezone": "UTC",
+      "schedule": [],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "functional-chain",
+      "result_owner": "rustfs-functional-chain.yml",
+      "disposition": "Nightly all-in-one six-responsibility scanner regression inside the functional chain plus manual dispatch",
+      "origin": "scanner-all-in-one"
+    },
+    {
+      "workflow": ".github/workflows/rustfs-scanner-perf-gate.yml",
+      "name": "RustFS Scanner Performance Gate",
+      "roles": [
+        "manual"
+      ],
+      "events": [
+        "workflow_call",
+        "workflow_dispatch"
+      ],
+      "cadence": "event",
+      "timezone": "UTC",
+      "schedule": [],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "functional-chain",
+      "result_owner": "rustfs-functional-chain.yml",
+      "disposition": "Dedicated performance-fleet ABBA scanner impact gate (optional when pf-testing is offline)",
+      "origin": "scanner-performance-gates"
+    },
+    {
+      "workflow": ".github/workflows/rustfs-scanner-soak.yml",
+      "name": "RustFS Scanner Soak and Weekly Matrix",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "workflow_call",
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "weekly",
+      "timezone": "UTC",
+      "schedule": [
+        "0 2 * * 0",
+        "0 3 1 * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 192,
+      "result_owner": "rustfs-scanner-soak.yml",
+      "disposition": "Weekly speed-budget sweep + 6h soak + restart recovery and monthly 24h release soak gate",
+      "failure_owner": "watchdog",
+      "origin": "scanner-performance-gates"
     }
   ]
 }

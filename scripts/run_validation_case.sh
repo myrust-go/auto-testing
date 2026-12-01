@@ -15,6 +15,10 @@ ARTIFACTS_DIR="$4"
 case "${CASE_ID}" in
   scanner.usage-[0-9][0-9]-*)
     SUITE=scripts/validation_scanner_usage/run_case.sh; EXTRA_ARGS=() ;;
+  scanner.all-in-one.*)
+    SUITE=scripts/validation_scanner_all_in_one/run_case.sh; EXTRA_ARGS=() ;;
+  perf.scanner-*)
+    SUITE=scripts/perf_gate/run_case.sh; EXTRA_ARGS=() ;;
   pool.*)
     SUITE=scripts/validation_pool/run_case.sh; EXTRA_ARGS=() ;;
   bucket-replication.*|site-replication.*)
@@ -34,7 +38,7 @@ case "${CASE_ID}" in
   source-procedure.table.*)
     SUITE=rustfs-table-test.sh; EXTRA_ARGS=() ;;
   source-procedure.upgrade.*)
-    SUITE=rustfs-upgrade-test.sh; EXTRA_ARGS=(--topology single-single --backends local) ;;
+    SUITE=rustfs-upgrade-test.sh; EXTRA_ARGS=(--topology single-multi --backends local) ;;
   scanner.usage-convergence|scanner.status-readiness|ilm.*)
     SUITE=rustfs-storage-test.sh; EXTRA_ARGS=() ;;
   kms.sse-kms-round-trip)
@@ -52,7 +56,7 @@ case "${CASE_ID}" in
     exit 2 ;;
 esac
 
-if [[ "${CASE_ID}" == pool.* || "${CASE_ID}" == bucket-replication.* || "${CASE_ID}" == site-replication.* || "${CASE_ID}" == scanner.usage-[0-9][0-9]-* || "${CASE_ID}" == ilm.* || "${CASE_ID}" == s3.compatibility.* || "${CASE_ID}" == source-procedure.* ]]; then
+if [[ "${CASE_ID}" == pool.* || "${CASE_ID}" == bucket-replication.* || "${CASE_ID}" == site-replication.* || "${CASE_ID}" == scanner.usage-[0-9][0-9]-* || "${CASE_ID}" == scanner.all-in-one.* || "${CASE_ID}" == perf.scanner-* || "${CASE_ID}" == ilm.* || "${CASE_ID}" == s3.compatibility.* || "${CASE_ID}" == source-procedure.* ]]; then
   python3 -B -c 'import json,sys; catalog=json.load(open(sys.argv[1])); valid={case["id"] for module in catalog["modules"]+catalog.get("local_modules",[]) for case in module["cases"]}; sys.exit(0 if sys.argv[2] in valid else 2)' \
     "${SCRIPT_DIR}/validation-cases.json" "${CASE_ID}" || {
       printf 'unknown canonical validation case: %s\n' "${CASE_ID}" >&2

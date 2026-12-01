@@ -1,0 +1,210 @@
+name: RustFS Scanner Performance Gate
+
+on:
+  workflow_call:
+    inputs:
+      chain_manifest:
+        description: Verified candidate and chain attempt from the chain driver
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      package_url:
+        description: Direct .deb URL (nightly/R2). Defaults to the latest nightly deb.
+        required: false
+        type: string
+      profile:
+        description: Workload scale profile (nightly=50k objects, weekly=200k objects, monthly=250k, smoke=2k)
+        type: choice
+        options:
+          - nightly
+          - weekly
+          - monthly
+          - smoke
+        default: nightly
+      media:
+        description: Target storage media class for tail latency SLA bounds
+        type: choice
+        options:
+          - flash
+          - hdd
+        default: flash
+      baseline_json:
+        description: Optional path to pinned historical release baseline JSON
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustfs-performance-suite
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUSTFS_ACCESS_KEY: ${{ secrets.RUSTFS_ACCESS_KEY }}
+  RUSTFS_SECRET_KEY: ${{ secrets.RUSTFS_SECRET_KEY }}
+  RUSTFS_NODES: ${{ secrets.RUSTFS_PERF_NODES || vars.RUSTFS_PERF_NODES || 'vm000 vm001 vm002 vm003' }}
+  RUSTFS_SSH_USER: ${{ secrets.RUSTFS_SSH_USER || vars.RUSTFS_SSH_USER || 'azureuser' }}
+  RUSTFS_NIGHTLY_PACKAGE_URL: ${{ vars.RUSTFS_NIGHTLY_PACKAGE_URL || 'https://dl.rustfs.com/artifacts/rustfs/packages/nightly/rustfs-nightly-latest.deb' }}
+  PF_TESTING_GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
+
+jobs:
+  scanner-perf-gate:
+    runs-on: pf-testing
+    timeout-minutes: 120
+    if: ${{ inputs.chain_manifest != '' || github.event_name == 'workflow_dispatch' }}
+    steps:
+      - name: Checkout auto-testing harness
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Initialize performance gate evidence
+        id: evidence
+        run: |
+          set -euo pipefail
+          umask 077
+          FUNCTIONAL_ARTIFACTS_DIR="${RUNNER_TEMP}/rustfs-scanner-perf-gate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p -- "${FUNCTIONAL_ARTIFACTS_DIR}" "${FUNCTIONAL_ARTIFACTS_DIR}-scratch"
+          {
+            printf 'FUNCTIONAL_ARTIFACTS_DIR=%s\n' "${FUNCTIONAL_ARTIFACTS_DIR}"
+            printf 'LOG_FILE=%s/suite.log\n' "${FUNCTIONAL_ARTIFACTS_DIR}"
+            printf 'REPORT_FILE=%s/report.md\n' "${FUNCTIONAL_ARTIFACTS_DIR}"
+            printf 'TMPDIR=%s-scratch\n' "${FUNCTIONAL_ARTIFACTS_DIR}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Bind functional candidate
+        id: chain
+        if: ${{ inputs.chain_manifest != '' }}
+        env:
+          CHAIN_MANIFEST: ${{ inputs.chain_manifest }}
+        run: python3 scripts/functional_chain_evidence.py consume
+
+      - name: Admit clean performance fleet
+        id: environment
+        timeout-minutes: 5
+        env:
+          FUNCTIONAL_ENVIRONMENT_RECEIPT: ${{ runner.temp }}/environment-scanner-perf-gate.json
+        run: python3 scripts/functional_environment.py enter --suite scanner-perf-gate
+
+      - name: Execute interleaved A-B-C-C-B-A scanner performance gate
+        id: test
+        timeout-minutes: 90
+        continue-on-error: true
+        env:
+          RUSTFS_PERF_GATE_PROFILE: ${{ inputs.profile || 'nightly' }}
+          RUSTFS_PERF_MEDIA: ${{ inputs.media || 'flash' }}
+          RUSTFS_PERF_BASELINE: ${{ inputs.baseline_json || '' }}
+          INPUT_PACKAGE_URL: ${{ inputs.package_url }}
+        run: |
+          set -euo pipefail
+          CANDIDATE_JSON="${FUNCTIONAL_ARTIFACTS_DIR}/candidate-manifest.json"
+          python3 - <<'PY' > "${CANDIDATE_JSON}"
+          import json, os
+          chain_raw = os.environ.get("CHAIN_MANIFEST", "")
+          if chain_raw:
+              manifest = json.loads(chain_raw)["candidate"]["manifest"]
+          else:
+              manifest = {
+                  "package_url": os.environ.get("INPUT_PACKAGE_URL") or os.environ.get("RUSTFS_NIGHTLY_PACKAGE_URL", ""),
+                  "package_sha256": os.environ.get("PACKAGE_SHA256", "0" * 64),
+                  "source_sha": os.environ.get("GITHUB_SHA", "0" * 40),
+                  "binary_sha256": os.environ.get("BINARY_SHA256", "0" * 64),
+              }
+          print(json.dumps(manifest, indent=2))
+          PY
+          TESTING_COMMIT="$(git rev-parse HEAD)"
+          RUN_DIR="${FUNCTIONAL_ARTIFACTS_DIR}/run-abba"
+          OVERALL_RC=0
+          ./rustfs-scanner-perf-gate.sh \
+            --validation-case perf.scanner-impact-abba \
+            --candidate-manifest "${CANDIDATE_JSON}" \
+            --testing-commit "${TESTING_COMMIT}" \
+            --validation-artifacts-dir "${RUN_DIR}" \
+            -y 2>&1 | tee -a "${LOG_FILE}" || OVERALL_RC=1
+          python3 scripts/validation_report.py \
+            --catalog validation-cases.json \
+            --results-dir "${RUN_DIR}/cases" \
+            --output "${RUN_DIR}/validation-report.md" \
+            --gate-case perf.scanner-impact-abba 2>&1 | tee -a "${LOG_FILE}" || OVERALL_RC=1
+          exit "${OVERALL_RC}"
+
+      - name: Generate performance gate report
+        id: chain_report
+        if: ${{ always() && steps.evidence.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          SRC_REPORT="${FUNCTIONAL_ARTIFACTS_DIR}/run-abba/report.md"
+          if [ -s "${SRC_REPORT}" ]; then
+            cp "${SRC_REPORT}" "${REPORT_FILE}"
+          else
+            {
+              echo "# RustFS Scanner Performance Gate Report"
+              echo ""
+              echo "| Case | Status | Assertions | Cleanup | Reason |"
+              echo "| --- | --- | --- | --- | --- |"
+              echo "| perf.scanner-impact-abba | FAIL | 0/3 | FAIL | gate report missing |"
+            } > "${REPORT_FILE}"
+          fi
+          cat "${REPORT_FILE}" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload performance gate artifacts
+        if: ${{ always() && steps.evidence.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rustfs-scanner-perf-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.FUNCTIONAL_ARTIFACTS_DIR }}
+          if-no-files-found: error
+
+      - name: Cleanup performance fleet (after)
+        id: environment_cleanup
+        timeout-minutes: 5
+        if: ${{ always() && steps.environment.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          ./rustfs_performance_test.sh --step 7 -y --log-file "${LOG_FILE:-/dev/null}" || true
+
+      - name: Release performance fleet lease
+        if: ${{ always() && steps.environment.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          FUNCTIONAL_ENVIRONMENT_RECEIPT: ${{ runner.temp }}/environment-scanner-perf-gate.json
+          CLEANUP_OUTCOME: ${{ steps.environment_cleanup.outcome }}
+        run: python3 scripts/functional_environment.py finish --suite scanner-perf-gate --cleanup-outcome "$CLEANUP_OUTCOME"
+
+      - name: Record chain evidence
+        id: chain_record
+        if: ${{ always() && inputs.chain_manifest != '' && steps.evidence.outcome == 'success' }}
+        env:
+          CHAIN_MANIFEST: ${{ inputs.chain_manifest }}
+          CHAIN_JOB_STATUS: ${{ job.status }}
+          CHAIN_TEST_OUTCOME: ${{ steps.test.outcome }}
+          CHAIN_REPORT_OUTCOME: ${{ steps.chain_report.outcome }}
+        run: >-
+          python3 scripts/functional_chain_evidence.py record --suite scanner-perf-gate
+          --report "${REPORT_FILE}"
+          --output "${RUNNER_TEMP}/chain-scanner-perf-gate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/scanner-perf-gate.json"
+
+      - name: Upload chain evidence
+        if: ${{ always() && steps.chain_record.outputs.written == 'true' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: functional-chain-scanner-perf-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/chain-scanner-perf-gate-${{ github.run_id }}-${{ github.run_attempt }}/scanner-perf-gate.json
+          if-no-files-found: error
+
+      - name: Enforce performance gate verdict
+        if: ${{ always() }}
+        env:
+          SUITE_OUTCOME: ${{ steps.test.outcome }}
+          REPORT_OUTCOME: ${{ steps.chain_report.outcome }}
+        run: |
+          test "$SUITE_OUTCOME" = success
+          test "$REPORT_OUTCOME" = success
+          python3 scripts/functional_chain_evidence.py verify-report --suite scanner-perf-gate --report "${REPORT_FILE}"

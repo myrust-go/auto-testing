@@ -185,6 +185,10 @@ run_validation() {
       *) die "unknown pool validation option: $1" ;;
     esac
   done
+  local profile=lifecycle-a
+  case "${case_id}" in
+    pool.hot-reload-expand|pool.hot-reload-decommission|pool.hot-reload-negative-guards) profile=multi-pool-cluster ;;
+  esac
   [[ "${case_id}" == pool.* ]] || die "pool validation case required"
   python3 -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from scripts.validation_pool.case_plan import POOL_CASE_IDS; sys.exit(0 if sys.argv[2] in POOL_CASE_IDS else 2)' \
     "${ROOT}" "${case_id}" || die "unknown canonical pool case: ${case_id}"
@@ -204,7 +208,7 @@ run_validation() {
   mkdir -p "${artifacts}/cases" "${artifacts}/evidence/${case_id}/pool"
   local evidence="${artifacts}/evidence/${case_id}" harness="${artifacts}/evidence/${case_id}/pool"
   python3 "${ROOT}/scripts/validation_result.py" --case-id "${case_id}" \
-    --profile lifecycle-a --result-file "${artifacts}/cases/${case_id}.json" \
+    --profile "${profile}" --result-file "${artifacts}/cases/${case_id}.json" \
     --verdict RUNNING --cleanup-status PENDING
   (setup_environment) > "${evidence}/setup.log" 2>&1 || setup_rc=$?
   if [ "${setup_rc}" -ne 0 ]; then
@@ -240,7 +244,7 @@ run_validation() {
     verdict=INFRA_ERROR; reason="pool environment or execution infrastructure failed; inspect evidence"
   fi
   local args=("${ROOT}/scripts/validation_result.py" --case-id "${case_id}"
-    --profile lifecycle-a --result-file "${artifacts}/cases/${case_id}.json"
+    --profile "${profile}" --result-file "${artifacts}/cases/${case_id}.json"
     --verdict "${verdict}" --cleanup-status "${cleanup_status}"
     --candidate-manifest "${candidate}" --rc-bin "$(command -v rc)"
     --testing-commit "${testing_commit}" --binary-sha256 "${binary_sha}"

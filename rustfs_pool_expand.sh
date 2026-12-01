@@ -145,6 +145,7 @@ ASSUME_YES=0
 WITH_WARP=0
 SKIP_DOWNLOAD=0
 FINALIZE_DECOMMISSION=0
+HOT_RELOAD="${RUSTFS_HOT_RELOAD:-0}"
 PREFLIGHT=0
 RESET=0
 LOG_FILE=""
@@ -358,12 +359,13 @@ canonical_query() {
 # HTTP status (000 on transport failure) and curl timing data to caller-owned
 # files so direct and proxy probes cannot overwrite each other.
 api_request() {
-  # $1: endpoint, $2: status file, $3: timing file, $4: method, $5: path, $6: query string
-  local endpoint="$1" code_file="$2" timing_file="$3" method="$4" path="$5" query="$6"
+  # $1: endpoint, $2: status file, $3: timing file, $4: method, $5: path, $6: query string, [$7: optional JSON body]
+  local endpoint="$1" code_file="$2" timing_file="$3" method="$4" path="$5" query="$6" body="${7:-}"
   local amz_date date_stamp host_port
   local canonical_headers signed_headers canonical_request string_to_sign
   local scope k_date k_region k_service k_signing signature auth
   local url tmp header_tmp metrics code connect_time starttransfer_time total_time curl_exit=0
+  local curl_extra=()
 
   if [ "${DRY_RUN}" -eq 1 ]; then
     log "DRY-RUN: API ${method} ${endpoint}${path}${query:+?${query}}"
@@ -407,12 +409,16 @@ $(sha256_hex "${canonical_request}")"
   url="${endpoint}${path}${query:+?${query}}"
   tmp="$(mktemp)"
   header_tmp="$(mktemp)"
+  if [ -n "${body}" ]; then
+    curl_extra=(-H "Content-Type: application/json" --data-raw "${body}")
+  fi
   if metrics="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o "${tmp}" -D "${header_tmp}" \
     -w $'%{http_code}\t%{time_connect}\t%{time_starttransfer}\t%{time_total}' \
     -H "Host: ${host_port}" \
     -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
     -H "x-amz-date: ${amz_date}" \
     -H "Authorization: ${auth}" \
+    "${curl_extra[@]}" \
     -X "${method}" "${url}")"; then
     curl_exit=0
   else
@@ -1435,15 +1441,125 @@ NOTE
   fi
 }
 
+node_service_main_pid() {
+  local node="$1"
+  if [ "${DRY_RUN}" -eq 1 ]; then
+    printf '0'
+    return 0
+  fi
+  ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" \
+    "systemctl show -p MainPID --value ${RUSTFS_SERVICE}" 2>/dev/null | tr -d '[:space:]'
+}
+
+abort_pool_maintenance_safe() {
+  [ "${DRY_RUN}" -eq 0 ] || return 0
+  local body
+  body="$(admin_api POST /rustfs/admin/v3/pools/maintenance/exit "" '{"apply":false}')" || true
+  log "maintenance abort response (HTTP $(admin_api_code)): ${body}"
+}
+
+hot_reload_transition() {
+  # $1: mode (expand|decommission), $2: target volumes spec, $3: expected pool count,
+  # $4: space-separated surviving/existing nodes whose MainPID must remain unchanged,
+  # $5: space-separated newly joining nodes to start (empty for decommission),
+  # $6: space-separated all nodes receiving the updated /etc/default/rustfs file
+  local mode="$1" target_volumes="$2" expected_pools="$3"
+  local existing_nodes_str="$4" joining_nodes_str="$5" config_nodes_str="$6"
+  local existing_nodes=() joining_nodes=() config_nodes=()
+  local pid_before=() node pid_after i payload body code
+
+  read -r -a existing_nodes <<<"${existing_nodes_str}"
+  if [ -n "${joining_nodes_str}" ]; then
+    read -r -a joining_nodes <<<"${joining_nodes_str}"
+  fi
+  read -r -a config_nodes <<<"${config_nodes_str}"
+
+  log "hot-reload (${mode}): capturing MainPID on surviving node(s): ${existing_nodes[*]}"
+  for ((i=0; i<${#existing_nodes[@]}; i++)); do
+    pid_before[i]="$(node_service_main_pid "${existing_nodes[i]}")"
+    if [ "${DRY_RUN}" -eq 0 ] && { [ -z "${pid_before[i]}" ] || [ "${pid_before[i]}" = "0" ]; }; then
+      die "failed to query running MainPID on ${existing_nodes[i]} before hot-reload"
+    fi
+  done
+
+  payload="$(jq -nc --arg mode "${mode}" --arg cfg "${RUSTFS_CONFIG_FILE}" \
+    '{mode:$mode, configFilePath:$cfg, reason:"auto-testing zero-downtime hot-reload"}')"
+  log "hot-reload (${mode}): entering maintenance mode"
+  body="$(admin_api POST /rustfs/admin/v3/pools/maintenance/enter "" "${payload}")"
+  code="$(admin_api_code)"
+  [ "${code}" = "200" ] || die "maintenance/enter failed (HTTP ${code}): ${body}"
+  if [ "${DRY_RUN}" -eq 0 ]; then
+    [ "$(printf '%s' "${body}" | jq -r '.active // false')" = "true" ] \
+      || die "maintenance/enter did not activate maintenance mode: ${body}"
+    [ "$(printf '%s' "${body}" | jq -r '.configLocked // false')" = "true" ] \
+      || die "maintenance/enter did not lock active config in memory: ${body}"
+  fi
+
+  for node in "${config_nodes[@]}"; do
+    write_rustfs_config "${node}" "${target_volumes}"
+    ensure_volume_dirs "${node}" "${target_volumes}"
+  done
+  if [ "${#joining_nodes[@]}" -gt 0 ]; then
+    start_and_wait_nodes "${joining_nodes[@]}"
+  fi
+
+  payload="$(jq -nc --arg mode "${mode}" --arg volumesSpec "${target_volumes}" --arg cfg "${RUSTFS_CONFIG_FILE}" \
+    '{mode:$mode, volumesSpec:$volumesSpec, configFilePath:$cfg}')"
+
+  log "hot-reload (${mode}): running configuration check"
+  body="$(admin_api POST /rustfs/admin/v3/pools/config/check "" "${payload}")"
+  code="$(admin_api_code)"
+  if [ "${code}" != "200" ] || { [ "${DRY_RUN}" -eq 0 ] && [ "$(printf '%s' "${body}" | jq -r '.valid // false')" != "true" ]; }; then
+    abort_pool_maintenance_safe
+    die "pools/config/check failed (HTTP ${code}): ${body}"
+  fi
+
+  log "hot-reload (${mode}): running live preflight check"
+  body="$(admin_api POST /rustfs/admin/v3/pools/preflight "" "${payload}")"
+  code="$(admin_api_code)"
+  if [ "${code}" != "200" ] || { [ "${DRY_RUN}" -eq 0 ] && [ "$(printf '%s' "${body}" | jq -r '.readyForHotReload // false')" != "true" ]; }; then
+    abort_pool_maintenance_safe
+    die "pools/preflight failed (HTTP ${code}): ${body}"
+  fi
+
+  payload="$(jq -nc --arg mode "${mode}" --arg volumesSpec "${target_volumes}" --arg cfg "${RUSTFS_CONFIG_FILE}" \
+    '{apply:true, mode:$mode, volumesSpec:$volumesSpec, configFilePath:$cfg}')"
+  log "hot-reload (${mode}): exiting maintenance mode and applying live topology cutover"
+  body="$(admin_api POST /rustfs/admin/v3/pools/maintenance/exit "" "${payload}")"
+  code="$(admin_api_code)"
+  [ "${code}" = "200" ] || die "pools/maintenance/exit failed (HTTP ${code}): ${body}"
+  if [ "${DRY_RUN}" -eq 0 ]; then
+    [ "$(printf '%s' "${body}" | jq -r '.reloaded // false')" = "true" ] \
+      || die "pools/maintenance/exit did not report reloaded=true: ${body}"
+    [ "$(printf '%s' "${body}" | jq -r '.zeroDowntime // false')" = "true" ] \
+      || die "pools/maintenance/exit did not report zeroDowntime=true: ${body}"
+    [ "$(printf '%s' "${body}" | jq -r '.newPoolCount // 0')" = "${expected_pools}" ] \
+      || die "pools/maintenance/exit reported unexpected pool count (expected ${expected_pools}): ${body}"
+  fi
+
+  for ((i=0; i<${#existing_nodes[@]}; i++)); do
+    pid_after="$(node_service_main_pid "${existing_nodes[i]}")"
+    if [ "${DRY_RUN}" -eq 0 ] && [ "${pid_after}" != "${pid_before[i]}" ]; then
+      die "zero-downtime violation: ${existing_nodes[i]} MainPID changed during hot-reload (${pid_before[i]} -> ${pid_after})"
+    fi
+  done
+  log "hot-reload (${mode}) succeeded with MainPID preserved on all surviving node(s)"
+}
+
 step5_expand_pool2() {
   log "step 5: expand to the second pool (${NODES[0]} + ${NODES[1]})"
-  confirm "About to stop ${NODES[0]} and update its config. Continue?"
-  service_action stop "${NODES[0]}"
-  write_rustfs_config "${NODES[0]}" "${VOLUMES_2}"
-  write_rustfs_config "${NODES[1]}" "${VOLUMES_2}"
-  ensure_volume_dirs "${NODES[0]}" "${VOLUMES_2}"
-  ensure_volume_dirs "${NODES[1]}" "${VOLUMES_2}"
-  start_and_wait_nodes "${NODES[0]}" "${NODES[1]}"
+  if [ "${HOT_RELOAD}" -eq 1 ]; then
+    confirm "About to enter expansion maintenance mode and zero-downtime hot-reload ${NODES[0]} + ${NODES[1]}. Continue?"
+    hot_reload_transition "expand" "${VOLUMES_2}" 2 "${NODES[0]}" "${NODES[1]}" "${NODES[0]} ${NODES[1]}"
+  else
+    confirm "About to stop ${NODES[0]} and update its config. Continue?"
+    service_action stop "${NODES[0]}"
+    write_rustfs_config "${NODES[0]}" "${VOLUMES_2}"
+    write_rustfs_config "${NODES[1]}" "${VOLUMES_2}"
+    ensure_volume_dirs "${NODES[0]}" "${VOLUMES_2}"
+    ensure_volume_dirs "${NODES[1]}" "${VOLUMES_2}"
+    start_and_wait_nodes "${NODES[0]}" "${NODES[1]}"
+  fi
   verify_stage_readiness 2
   configure_proxy_stage 2
   verify_pools 2
@@ -1459,26 +1575,32 @@ step6_rebalance() {
 }
 
 step7_expand_pool3() {
-  local pool_count=3 volumes="${VOLUMES_3}" stop_nodes=("${NODES[0]}" "${NODES[1]}")
+  local pool_count=3 volumes="${VOLUMES_3}" stop_nodes=("${NODES[0]}" "${NODES[1]}") joining_nodes=("${NODES[2]}")
   if [ "${#NODES[@]}" -ge 4 ]; then
     # 4x4 topology: the third expansion brings in node 4 as pool 4
     pool_count=4
     volumes="${VOLUMES_4}"
     stop_nodes=("${NODES[0]}" "${NODES[1]}" "${NODES[2]}")
+    joining_nodes=("${NODES[2]}" "${NODES[3]}")
   fi
   log "step 7: expand to ${pool_count} pool(s) (all nodes)"
-  confirm "About to stop ${stop_nodes[*]} and update all node configs. Continue?"
-  local node
-  for node in "${stop_nodes[@]}"; do
-    service_action stop "${node}"
-  done
-  for node in "${NODES[@]}"; do
-    write_rustfs_config "${node}" "${volumes}"
-  done
-  for node in "${NODES[@]}"; do
-    ensure_volume_dirs "${node}" "${volumes}"
-  done
-  start_and_wait_nodes "${NODES[@]}"
+  if [ "${HOT_RELOAD}" -eq 1 ]; then
+    confirm "About to enter expansion maintenance mode and zero-downtime hot-reload to ${pool_count} pool(s). Continue?"
+    hot_reload_transition "expand" "${volumes}" "${pool_count}" "${stop_nodes[*]}" "${joining_nodes[*]}" "${NODES[*]}"
+  else
+    confirm "About to stop ${stop_nodes[*]} and update all node configs. Continue?"
+    local node
+    for node in "${stop_nodes[@]}"; do
+      service_action stop "${node}"
+    done
+    for node in "${NODES[@]}"; do
+      write_rustfs_config "${node}" "${volumes}"
+    done
+    for node in "${NODES[@]}"; do
+      ensure_volume_dirs "${node}" "${volumes}"
+    done
+    start_and_wait_nodes "${NODES[@]}"
+  fi
   verify_stage_readiness "${#NODES[@]}"
   configure_proxy_stage "${#NODES[@]}"
   verify_pools "${pool_count}"
@@ -1579,26 +1701,35 @@ step9_decommission() {
     sleep "${DECOMMISSION_RETRY_DELAY}"
   done
   if [ "${FINALIZE_DECOMMISSION}" -eq 1 ]; then
-    local after_volumes="${VOLUMES_AFTER_DECOMMISSION}"
+    local after_volumes="${VOLUMES_AFTER_DECOMMISSION}" expected_remaining=2
     if [ "${#NODES[@]}" -ge 4 ]; then
       after_volumes="${VOLUMES_AFTER_DECOMMISSION_4}"
+      expected_remaining=3
     fi
-    log "decommission done; removing pool ${DECOMMISSION_POOL_ID} from all node configs and restarting"
-    confirm "About to update all node configs (remove the decommissioned pool) and restart services. Continue?"
-    for node in "${NODES[@]}"; do
-      write_rustfs_config "${node}" "${after_volumes}"
-    done
-    service_action_all restart
-    for node in "${NODES[@]}"; do
-      wait_service_active "${node}"
-    done
+    local retired="${NODES[0]}" retired_endpoint="${NODE_ENDPOINTS[0]}" node
+    local -a NODES=("${NODES[@]:1}") NODE_ENDPOINTS=("${NODE_ENDPOINTS[@]:1}")
+    local ADMIN_ENDPOINT="${NODE_ENDPOINTS[0]}"
+    if [ "${HOT_RELOAD}" -eq 1 ]; then
+      log "decommission done; removing pool ${DECOMMISSION_POOL_ID} through hot-reload on the surviving nodes"
+      confirm "About to enter decommission maintenance mode and hot-reload surviving nodes. Continue?"
+      hot_reload_transition "decommission" "${after_volumes}" "${expected_remaining}" "${NODES[*]}" "" "${NODES[*]}"
+      service_action stop "${retired}"
+    else
+      log "decommission done; restarting the surviving nodes with the remaining pools"
+      confirm "About to stop the retired node and restart the surviving services. Continue?"
+      service_action stop "${retired}"
+      for node in "${NODES[@]}"; do
+        write_rustfs_config "${node}" "${after_volumes}"
+      done
+      service_action_all restart
+      for node in "${NODES[@]}"; do
+        wait_service_active "${node}"
+      done
+    fi
+    (NODES=("${retired}"); NODE_ENDPOINTS=("${retired_endpoint}"); assert_node_not_ready 0)
     verify_stage_readiness "${#NODES[@]}"
     configure_proxy_stage "${#NODES[@]}"
-    if [ "${#NODES[@]}" -ge 4 ]; then
-      verify_pools 3
-    else
-      verify_pools 2
-    fi
+    verify_pools "${expected_remaining}"
   fi
 }
 
@@ -1621,6 +1752,8 @@ step10_survivor_metadata() {
     return 0
   fi
   local body ids probe_bucket="pool-step10-survivor" code node found
+  local -a NODES=("${NODES[@]:1}") NODE_ENDPOINTS=("${NODE_ENDPOINTS[@]:1}")
+  local ADMIN_ENDPOINT="${NODE_ENDPOINTS[0]}"
   # (a) pool ids must stay unique after the removal (the stale-id bug also
   # collided a re-added pool with the survivor's id).
   body="$(admin_api GET /rustfs/admin/v3/pools/list "")"
@@ -1662,11 +1795,7 @@ step10_survivor_metadata() {
     wait_service_active "${node}"
   done
   verify_stage_readiness "${#NODES[@]}"
-  if [ "${#NODES[@]}" -ge 4 ]; then
-    verify_pools 3
-  else
-    verify_pools 2
-  fi
+  verify_pools "${#NODES[@]}"
   body="$(admin_api PUT "/${probe_bucket}" "")"
   code="$(admin_api_code)"
   if [ "${code}" != "200" ] && [ "${code}" != "409" ]; then
@@ -1692,7 +1821,8 @@ Options:
   --step N                   Run a single step (repeatable)
   --steps 1,3,5-7            Run steps in order
   --with-warp                Automate step 4 (warp writes + usage monitoring)
-  --finalize-decommission    After decommission, remove the pool from the topology and restart
+  --finalize-decommission    After decommission, remove the pool from the topology and restart (or hot-reload with --hot-reload)
+  --hot-reload               Use zero-downtime maintenance mode, config/preflight checks, and live hot-reload instead of restarts
   --skip-download            Skip download when the package already exists
   --version VER              RustFS release tag to test, e.g. 1.0.0-rc.3 (default from config)
   --package-url URL          Full package download URL (overrides --version)
@@ -1809,6 +1939,7 @@ main() {
       --steps) expand_steps "$1"; shift ;;
       --with-warp) WITH_WARP=1 ;;
       --finalize-decommission) FINALIZE_DECOMMISSION=1 ;;
+      --hot-reload) HOT_RELOAD=1 ;;
       --skip-download) SKIP_DOWNLOAD=1 ;;
       --version) RUSTFS_VERSION="$1"; shift ;;
       --package-url) PACKAGE_URL="$1"; shift ;;

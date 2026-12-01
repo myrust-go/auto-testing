@@ -81,6 +81,12 @@ on:
       - scripts/validation_scanner_usage/**
       - testdata/scanner-usage/**
       - docs/scanner-usage-validation.md
+      - test_validation_scanner_all_in_one.py
+      - rustfs-scanner-all-in-one-test.sh
+      - scripts/validation_scanner_all_in_one/**
+      - test_perf_gate.py
+      - rustfs-scanner-perf-gate.sh
+      - scripts/perf_gate/**
       - .github/workflows/validation-catalog-tests.yml
   push:
     branches: [main]
@@ -163,6 +169,12 @@ on:
       - scripts/validation_scanner_usage/**
       - testdata/scanner-usage/**
       - docs/scanner-usage-validation.md
+      - test_validation_scanner_all_in_one.py
+      - rustfs-scanner-all-in-one-test.sh
+      - scripts/validation_scanner_all_in_one/**
+      - test_perf_gate.py
+      - rustfs-scanner-perf-gate.sh
+      - scripts/perf_gate/**
       - .github/workflows/validation-catalog-tests.yml
 
 permissions:
@@ -204,3 +216,5 @@ jobs:
       - run: RUSTFS_TIER_TEST_MODE=versioned-cleanup bash test_rustfs_tier.sh
       - run: python3 -B -m unittest -v test_validation_scanner_usage.py
       - run: bash -n rustfs-scanner-usage-test.sh scripts/validation_scanner_usage/run_case.sh
+      - run: python3 -B -m unittest -v test_validation_scanner_all_in_one.py test_perf_gate.py
+      - run: bash -n rustfs-scanner-all-in-one-test.sh scripts/validation_scanner_all_in_one/run_case.sh rustfs-scanner-perf-gate.sh scripts/perf_gate/run_case.sh
