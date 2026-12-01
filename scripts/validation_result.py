@@ -12,6 +12,7 @@ import sys
 import tempfile
 
 from validation_catalog import catalog_modules, validate_snapshot
+from validation_topology import profile_for, verify_observation
 
 
 def write_result(path: Path, value: dict) -> None:
@@ -92,7 +93,23 @@ def main() -> int:
         if args.predeployment_blocked:
             result["execution_stage"] = "pre-deployment"
             result["provenance"]["binary_sha256"] = None
-        result["evidence"] = args.evidence
+        result["evidence"] = list(args.evidence)
+        required_profile = profile_for(args.case_id)
+        if required_profile:
+            if args.profile != required_profile:
+                parser.error(f"{args.case_id} requires profile {required_profile}")
+            relative = f"evidence/{args.case_id}/topology.json"
+            topology_path = args.result_file.parent.parent / relative
+            if topology_path.is_file():
+                result["evidence"].append(relative)
+            if args.verdict == "PASS":
+                try:
+                    verify_observation(args.result_file.parent.parent, args.case_id, args.profile, binary_sha256)
+                except (OSError, ValueError) as exc:
+                    result.update(verdict="INFRA_ERROR", migration_status="unverified", reason=str(exc))
+                    write_result(args.result_file, result)
+                    print(f"validation topology error: {exc}", file=sys.stderr)
+                    return 1
         if args.verdict == "PASS":
             if not args.evidence or args.cleanup_status != "PASS":
                 parser.error("PASS requires evidence and clean finalization")

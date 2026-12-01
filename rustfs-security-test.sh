@@ -256,6 +256,9 @@ RUSTFS_OBS_LOGGER_LEVEL=${RUSTFS_OBS_LOGGER_LEVEL}
 RUSTFS_OBS_LOG_DIRECTORY="${RUSTFS_OBS_LOG_DIRECTORY}"
 EOF
   if [ "${VALIDATION_CASE}" = oidc.login-and-session ]; then
+    if [[ "${VALIDATION_OIDC_ORIGIN}" == http://* ]]; then
+      echo 'RUSTFS_IDENTITY_OPENID_ALLOW_INSECURE_TRANSPORT=true'
+    fi
     cat <<EOF
 RUSTFS_OUTBOUND_ALLOW_ORIGINS=${VALIDATION_OIDC_ORIGIN}
 RUSTFS_IDENTITY_OPENID_ENABLE=on
@@ -643,8 +646,10 @@ validation_write_evidence() {
 
 validation_write_result() {
   local verdict="$1" reason="$2" cleanup_status="$3"
+  local profile=single-1disk
+  if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then profile=configured-endpoint; fi
   local args=("${SCRIPT_DIR}/scripts/validation_result.py"
-    --case-id "${VALIDATION_CASE}" --profile single-1disk
+    --case-id "${VALIDATION_CASE}" --profile "${profile}"
     --result-file "${VALIDATION_ARTIFACTS_DIR}/cases/${VALIDATION_CASE}.json"
     --verdict "${verdict}" --cleanup-status "${cleanup_status}")
   if [ -n "${reason}" ]; then args+=(--reason "${reason}"); fi
@@ -684,6 +689,7 @@ admin_policy_detach() { admin_api POST "/rustfs/admin/v3/idp/builtin/policy/deta
 case_iam_102_user_disable() {
   local user="sec102u" secret="sec102secret" out
   out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
+  admin_policy_attach "${user}" readonly >/dev/null; assert_admin_ok 200 "grant read access"
   aws_run_as "${user}" "${secret}" -- s3 ls; assert_aws_ok "enabled user works"
   out="$(admin_api PUT "/rustfs/admin/v3/set-user-status?accessKey=${user}&status=disabled")"; assert_admin_ok 200 "disable"
   aws_run_as "${user}" "${secret}" -- s3 ls; assert_aws_denied "disabled user denied" InvalidAccessKeyId AccessDenied
@@ -695,6 +701,7 @@ case_iam_102_user_disable() {
 case_iam_103_delete_invalidates() {
   local user="sec103u" secret="sec103secret" out
   out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
+  admin_policy_attach "${user}" readonly >/dev/null; assert_admin_ok 200 "grant read access"
   aws_run_as "${user}" "${secret}" -- s3 ls; assert_aws_ok "user works before delete"
   out="$(admin_user_remove "${user}")"; assert_admin_ok 200 "remove-user"
   aws_run_as "${user}" "${secret}" -- s3 ls; assert_aws_denied "deleted user denied" InvalidAccessKeyId AccessDenied
@@ -1276,8 +1283,13 @@ main() {
     fi
     env_setup "${topo}"
     if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
-      VALIDATION_BINARY_SHA256="$(printf 'sha256sum /usr/bin/rustfs\n' | run_remote "${NODES[0]}" | awk '{print $1}')"
+      VALIDATION_BINARY_SHA256="$(printf 'sudo -n sha256sum /proc/$(systemctl show -p MainPID --value rustfs)/exe\n' | run_remote "${NODES[0]}" | awk '{print $1}')"
       [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installed RustFS binary SHA-256 unavailable"
+      if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then
+        RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" python3 "${SCRIPT_DIR}/scripts/validation_topology.py" \
+          --endpoint="${ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
+          --output "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/topology.json" || warn "running topology could not be verified"
+      fi
     fi
     if [ -z "${RUSTFS_VERSION_INFO}" ]; then
       RUSTFS_VERSION_INFO="$(detect_rustfs_version)"

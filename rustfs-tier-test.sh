@@ -1739,8 +1739,10 @@ validation_evidence_items() {
 
 validation_write_result() {
   local verdict="$1" reason="$2" cleanup_status="$3"
+  local profile=lifecycle-b
+  if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then profile=configured-endpoint; fi
   local args=("${SCRIPT_DIR}/scripts/validation_result.py"
-    --case-id "${VALIDATION_CASE}" --profile lifecycle-b
+    --case-id "${VALIDATION_CASE}" --profile "${profile}"
     --result-file "${VALIDATION_ARTIFACTS_DIR}/cases/${VALIDATION_CASE}.json"
     --verdict "${verdict}" --cleanup-status "${cleanup_status}")
   if [ -n "${reason}" ]; then args+=(--reason "${reason}"); fi
@@ -3332,6 +3334,11 @@ test_aud101() {
   body="$(admin_api GET /rustfs/admin/v3/audit/target/list "")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "GET audit target list -> HTTP ${code}: ${body}"; return 1; }
   printf '%s' "${body}" | grep -q "audit1" || { echo "audit1 not listed: ${body}"; return 1; }
+  admin_api DELETE "/rustfs/admin/v3/audit/target/audit_webhook/audit1/reset" "" >/dev/null
+  [ "$(admin_api_code)" = "200" ] || { echo "resetting audit1 returned HTTP $(admin_api_code)"; return 1; }
+  body="$(admin_api GET "/rustfs/admin/v3/audit/target/list" "")"
+  [ "$(admin_api_code)" = "200" ] && ! printf '%s' "${body}" | grep -q '"audit1"' \
+    || { echo "audit1 is still registered or the listing failed"; return 1; }
 }
 
 test_aud102() {
@@ -3584,11 +3591,22 @@ main() {
     fi
     env_setup "${topo}"
     if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
-      VALIDATION_BINARY_SHA256="$(printf 'sha256sum /usr/bin/rustfs\n' | run_remote "${SOURCE_NODE}" | awk '{print $1}')"
+      VALIDATION_BINARY_SHA256="$(printf 'sudo -n sha256sum /proc/$(systemctl show -p MainPID --value rustfs)/exe\n' | run_remote "${SOURCE_NODE}" | awk '{print $1}')"
       [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installed RustFS binary SHA-256 unavailable"
+      if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then
+        RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" python3 "${SCRIPT_DIR}/scripts/validation_topology.py" \
+          --endpoint="${ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
+          --output "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/topology.json" || warn "running topology could not be verified"
+      fi
     fi
     PASS=0; FAIL=0; UNSUPPORTED=0; FAILED_TESTS=()
     if [[ "${VALIDATION_CASE}" == source-procedure.tier.* ]]; then
+      case "${VALIDATION_SOURCE_CASE_ID}" in
+        TIER-102|TIER-103|TIER-106|TIER-108|TIER-111)
+          add_tier rustfs "${TIER_NAME}" "${TARGET_ENDPOINT}" "${TIER_BUCKET}" "${ACCESS_KEY}" "${SECRET_KEY}"
+          assert_rc_ok "create source procedure tier" || die "failed to prepare ${TIER_NAME}"
+          ;;
+      esac
       run_all_tests
     elif [ -n "${VALIDATION_CASE}" ]; then
       case "${VALIDATION_CASE}" in

@@ -2091,6 +2091,9 @@ main() {
     *) die "unknown upgrade mode: ${UPGRADE_MODE} (in-place|rolling-ha|rolling-ha-with-rollback)" ;;
   esac
   [ "${#SELECTED_TOPOLOGIES[@]}" -gt 0 ] || die "no topology selected (--all-topologies / --topology)"
+  if [ -n "${VALIDATION_CASE}" ] && { [ "${#SELECTED_TOPOLOGIES[@]}" -ne 1 ] || [ "${SELECTED_TOPOLOGIES[0]}" != "${TOPO_SINGLE_MULTI}" ]; }; then
+    die "upgrade validation requires one node with four drives (--topology single-multi)"
+  fi
   IFS=',' read -r -a BACKENDS <<<"${backends_arg}"
   [ "${#BACKENDS[@]}" -gt 0 ] || die "no backends selected (--backends local,vault-kv2)"
 
@@ -2198,8 +2201,13 @@ main() {
         upgrade_rolling_ha "${topo}"
       fi
       if [ -n "${VALIDATION_CASE}" ]; then
-        VALIDATION_BINARY_SHA256="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${NODES[0]}" 'sha256sum /usr/bin/rustfs' | awk '{print $1}')"
+        VALIDATION_BINARY_SHA256="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${NODES[0]}" 'sudo -n sha256sum /proc/$(systemctl show -p MainPID --value rustfs)/exe' | awk '{print $1}')"
         [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installed binary SHA-256 unavailable"
+        if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then
+          RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" python3 "${SCRIPT_DIR}/scripts/validation_topology.py" \
+            --endpoint="${ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
+            --output "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/topology.json" || warn "running topology could not be verified"
+        fi
       fi
       CURRENT_PHASE=VERIFY
       PASS=0; FAIL=0; FAILED_TESTS=()

@@ -15,6 +15,19 @@ ROOT = Path(__file__).resolve().parent
 
 
 class TableRemotePrivilegeTests(unittest.TestCase):
+    def test_dry_run_performs_no_remote_or_bucket_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "calls"
+            for name in ("aws", "ssh"):
+                binary = root / name
+                binary.write_text('#!/bin/sh\necho called >> "$TABLE_CALL_LOG"\nexit 1\n')
+                binary.chmod(0o755)
+            result = subprocess.run(["bash", str(ROOT / "rustfs-table-test.sh"), "--dry-run"], capture_output=True,
+                                    env={**os.environ, "PATH": tmp + os.pathsep + os.environ["PATH"], "TABLE_CALL_LOG": str(log)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(log.exists())
+
     def test_package_download_uses_data_backed_staging_path(self):
         script = (ROOT / "rustfs-table-test.sh").read_text()
         self.assertIn('pkg_dir="/data/rustfs1"', script)
