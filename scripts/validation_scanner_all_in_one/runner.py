@@ -170,6 +170,7 @@ class LiveAllInOneDriver:
         self._configured_tier_name: str | None = None
         self._configured_remote_targets: list[tuple[str, str]] = []
         self._site_replication_enabled = False
+        self.last_cleanup: dict[str, Any] | None = None
 
     def _record_503_if_present(self, message: str) -> None:
         lower = message.lower()
@@ -426,10 +427,12 @@ class LiveAllInOneDriver:
         )
         if isinstance(arn_resp, str) and arn_resp.strip():
             arn = arn_resp.strip()
-        elif isinstance(arn_resp, Mapping) and arn_resp.get("arn"):
-            arn = str(arn_resp["arn"])
+        elif isinstance(arn_resp, Mapping) and isinstance(arn_resp.get("arn"), str):
+            arn = arn_resp["arn"].strip()
         else:
-            arn = f"arn:rustfs:replication::{src_bucket}:{dst_bucket}"
+            arn = ""
+        if not arn.startswith("arn:"):
+            raise ProbeError(f"set-remote-target returned no ARN for {src_bucket}")
         self._configured_remote_targets.append((src_bucket, arn))
         repl_cfg = json.dumps(
             {
@@ -510,9 +513,23 @@ class LiveAllInOneDriver:
                     "/rustfs/admin/v3/remove-remote-target",
                     query=f"bucket={src_bucket}&arn={arn}",
                 )
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"remove-remote-target ({src_bucket}) failed: {exc}")
-        self._configured_remote_targets.clear()
+            except ProbeError as exc:
+                # Deleting the replication configuration can also unregister
+                # the target. Confirm absence rather than trusting the error.
+                try:
+                    targets = self._admin_request(
+                        site_a, "GET", "/rustfs/admin/v3/list-remote-targets", query=f"bucket={src_bucket}"
+                    )
+                except ProbeError as list_error:
+                    errors.append(f"list-remote-targets ({src_bucket}) failed: {list_error}")
+                    continue
+                if not isinstance(targets, list) or any(
+                    not isinstance(target, Mapping) or not isinstance(target.get("arn"), str)
+                    or not target["arn"] or target["arn"] == arn for target in targets
+                ):
+                    errors.append(f"remove-remote-target ({src_bucket}) failed: {exc}")
+                    continue
+            self._configured_remote_targets.remove((src_bucket, arn))
 
         if self._configured_tier_name:
             tier_name = self._configured_tier_name
@@ -593,7 +610,7 @@ class LiveAllInOneDriver:
             f"  [ -d \"$root/{bucket}/{key}\" ] || continue; "
             f"  c=$(find \"$root/{bucket}/{key}\" -type f -name 'part.*' -size +0c 2>/dev/null | wc -l); "
             f"  bad=$(find \"$root/{bucket}/{key}\" -type f -name '*.corrupt*' 2>/dev/null | wc -l); "
-            f"  count=$((count + c)); corrupt=$((corrupt + bad)); "
+            f"  if [ \"$c\" -gt 0 ]; then count=$((count + 1)); fi; corrupt=$((corrupt + bad)); "
             f"done; "
             f"printf 'SHARDS=%d CORRUPT=%d\\n' \"$count\" \"$corrupt\""
         )
@@ -636,6 +653,9 @@ class LiveAllInOneDriver:
                 out = self._exec_ssh(node, script)
             except ProbeError as exc:
                 orphans.append(f"{node}:ssh-orphan-scan-error:{exc}")
+                continue
+            if out.get("timed_out") or out.get("exit_code") != 0:
+                orphans.append(f"{node}:ssh-orphan-scan-incomplete")
                 continue
             for line in str(out.get("stdout", "")).splitlines():
                 cleaned = line.strip()
@@ -722,7 +742,7 @@ class LiveAllInOneDriver:
                     for row in listing.get(group, []) or []:
                         vid = row.get("VersionId")
                         base_args: list[str] = ["delete-object", "--bucket", bucket, "--key", row["Key"]]
-                        if vid and vid != "null":
+                        if vid is not None:
                             base_args.extend(["--version-id", str(vid)])
                         try:
                             self._s3_call(client, *base_args)
@@ -767,6 +787,26 @@ class LiveAllInOneDriver:
                 remaining.append(bucket)
         return remaining
 
+    def _finish_case(self, site_a, site_b, tier, lease, retain_until):
+        errors = self._teardown_control_plane(site_a)
+        remaining = []
+        for client, owned in ((site_a, self.owned_site_a), (site_b, self.owned_site_b), (tier, self.owned_tier)):
+            try:
+                remaining.extend(self._cleanup_buckets(client, owned, compliance_wait_until_mono=retain_until))
+            except (OSError, ProbeError) as exc:
+                errors.append(f"bucket cleanup: {type(exc).__name__}")
+                remaining.extend(sorted(owned))
+        orphans = self._scan_orphan_files_on_nodes(self.topology.buckets.prefix)
+        clean = not (errors or remaining or orphans)
+        released = False
+        try:
+            receipt = lease.finish("success" if clean else "failure")
+            released = receipt.get("state") == "clean" and not lease.entered
+        except (OSError, RuntimeError, ValueError) as exc:
+            errors.append(f"lease finalization: {type(exc).__name__}")
+        return {"status": "PASS" if clean and released else "FAIL", "lease_released": released,
+                "remaining_owned_buckets": remaining, "control_plane_errors": errors, "orphan_files": orphans}
+
     def run_case(self, case_id: str) -> dict[str, Any]:
         """Run one all-in-one case against live endpoints and return structured observations."""
 
@@ -801,14 +841,14 @@ class LiveAllInOneDriver:
 
         bplan = self.topology.buckets
         tier_name = f"WARM_{bplan.prefix.upper().replace('-', '_')}"
-        remaining_buckets: list[str] = []
-        lease_finished = False
-        lease_released = False
+        self.last_cleanup = None
         comp_retain_until_mono = 0.0
+        admitted = False
 
         try:
             lease.check()
             lease.enter()
+            admitted = True
 
             status_before = self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status")
             epoch_trace: list[dict[str, int]] = [self._extract_epoch_cycle(status_before)]
@@ -1365,22 +1405,7 @@ class LiveAllInOneDriver:
                     }
                 )
 
-            # 10. Perform deterministic control-plane + bucket cleanup, orphan scan, & fleet lease release!
-            control_plane_errors = self._teardown_control_plane(site_a)
-            remaining_buckets.extend(
-                self._cleanup_buckets(site_a, self.owned_site_a, compliance_wait_until_mono=comp_retain_until_mono)
-            )
-            remaining_buckets.extend(
-                self._cleanup_buckets(site_b, self.owned_site_b, compliance_wait_until_mono=comp_retain_until_mono)
-            )
-            remaining_buckets.extend(self._cleanup_buckets(warm_tier, self.owned_tier))
-            orphan_files = self._scan_orphan_files_on_nodes(bplan.prefix)
-
-            cleanup_ok = not remaining_buckets and not control_plane_errors and not orphan_files
-            lease.finish("success" if cleanup_ok else "failure")
-            lease_finished = True
-            lease_released = cleanup_ok
-            cleanup_status = "PASS" if cleanup_ok and lease_released else "FAIL"
+            self.last_cleanup = self._finish_case(site_a, site_b, warm_tier, lease, comp_retain_until_mono)
 
             bitrot_entry: dict[str, Any] = {
                 "bucket": cold_obj["bucket"],
@@ -1473,11 +1498,7 @@ class LiveAllInOneDriver:
                     "targets": [{"bucket": cold_obj["bucket"], "key": cold_obj["key"]}],
                 },
                 "cleanup": {
-                    "status": cleanup_status,
-                    "remaining_owned_buckets": remaining_buckets,
-                    "control_plane_errors": control_plane_errors,
-                    "orphan_files": orphan_files,
-                    "lease_released": lease_released,
+                    **self.last_cleanup,
                     "lingering_mrf_entries": int(queues_after.get("mrf_depth", 0)),
                 },
             }
@@ -1487,27 +1508,8 @@ class LiveAllInOneDriver:
                     signal.signal(sig, prev)
                 except Exception:  # noqa: BLE001
                     pass
-            if self._site_replication_enabled or self._configured_remote_targets or self._configured_tier_name:
-                try:
-                    self._teardown_control_plane(site_a)
-                except Exception:  # noqa: BLE001
-                    pass
-            if self.owned_site_a or self.owned_site_b or self.owned_tier:
-                try:
-                    self._cleanup_buckets(
-                        site_a, self.owned_site_a, compliance_wait_until_mono=comp_retain_until_mono
-                    )
-                    self._cleanup_buckets(
-                        site_b, self.owned_site_b, compliance_wait_until_mono=comp_retain_until_mono
-                    )
-                    self._cleanup_buckets(warm_tier, self.owned_tier)
-                except Exception:  # noqa: BLE001
-                    pass
-            if lease.entered and not lease_finished:
-                try:
-                    lease.finish("failure")
-                except Exception:  # noqa: BLE001
-                    pass
+            if admitted and self.last_cleanup is None:
+                self.last_cleanup = self._finish_case(site_a, site_b, warm_tier, lease, comp_retain_until_mono)
 
 
 def execute_case(
@@ -1552,6 +1554,7 @@ def execute_case(
     _atomic_write_json(receipt_path, result)
 
     prefix = f"evidence/{case_id}/"
+    driver = None
     try:
         if observations is not None:
             collected = dict(observations)
@@ -1566,8 +1569,12 @@ def execute_case(
         eval_file = evidence.save("oracle-evaluation", evaluation)
 
         cleanup_block = collected.get("cleanup") or {}
-        cleanup_status = "PASS" if cleanup_block.get("status") == "PASS" and cleanup_block.get("lease_released") is True and not cleanup_block.get("remaining_owned_buckets") and not cleanup_block.get("orphan_files") else "FAIL"
-        cleanup_file = evidence.save("cleanup", {"status": cleanup_status, **cleanup_block})
+        cleanup_status = "PASS" if (
+            cleanup_block.get("status") == "PASS" and cleanup_block.get("lease_released") is True
+            and not cleanup_block.get("remaining_owned_buckets") and not cleanup_block.get("orphan_files")
+            and not cleanup_block.get("control_plane_errors")
+        ) else "FAIL"
+        cleanup_file = evidence.save("cleanup", {**cleanup_block, "status": cleanup_status})
 
         formatted_assertions: list[dict[str, Any]] = []
         for idx, item in enumerate(evaluation["assertions"], 1):
@@ -1615,6 +1622,11 @@ def execute_case(
         result["reason"] = f"{type(exc).__name__}: {exc}"
         result["evidence"] = [prefix + err_file]
     finally:
+        if driver is not None and driver.last_cleanup is not None and result["verdict"] != "PASS" and not any(
+            name.endswith("-cleanup.json") for name in result.get("evidence", [])
+        ):
+            result["cleanup_status"] = driver.last_cleanup["status"]
+            result.setdefault("evidence", []).append(prefix + evidence.save("cleanup", driver.last_cleanup))
         result["finished_at"] = utc_now()
         _atomic_write_json(receipt_path, result)
 

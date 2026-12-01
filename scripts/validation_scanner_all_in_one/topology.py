@@ -18,6 +18,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from scripts.validation_scanner_usage.client import endpoint_url
 
 DEFAULT_NODES: tuple[str, ...] = ("vm000", "vm001", "vm002", "vm003")
+NON_INLINE_OBJECT_BYTES = 4 * 1024 * 1024
 
 # Full six-responsibility production configuration. Every scanner responsibility
 # (usage, lifecycle, bucket replication, site replication, bitrot, heal/MRF) is
@@ -225,7 +226,7 @@ def build_topology(
             ssh_user=ssh_user,
             seed_objects=200 if seed_objects is None else seed_objects,
             parity_shards=2,
-            non_inline_bytes=160 * 1024,
+            non_inline_bytes=NON_INLINE_OBJECT_BYTES,
             use_fleet_lease=False,
         )
     elif canonical == "configured-endpoint":
@@ -278,7 +279,7 @@ def build_topology(
             ssh_user=ssh_user,
             seed_objects=200 if seed_objects is None else seed_objects,
             parity_shards=2,
-            non_inline_bytes=160 * 1024,
+            non_inline_bytes=NON_INLINE_OBJECT_BYTES,
             use_fleet_lease=False,
         )
     else:
@@ -342,7 +343,7 @@ def build_topology(
             ssh_user=ssh_user,
             seed_objects=1000 if seed_objects is None else seed_objects,
             parity_shards=4,
-            non_inline_bytes=160 * 1024,
+            non_inline_bytes=NON_INLINE_OBJECT_BYTES,
             use_fleet_lease=True,
         )
 
@@ -390,8 +391,10 @@ def validate_topology_spec(spec: TopologySpec) -> None:
         raise ValueError("seed_objects must be positive")
     if spec.parity_shards <= 0:
         raise ValueError("parity_shards must be positive")
-    if spec.non_inline_bytes < 131072:
-        raise ValueError("non_inline_bytes must exceed the 128 KiB inline object threshold")
+    data_shards = max(1, len(spec.site_a.nodes) * spec.site_a.disks_per_node - spec.parity_shards)
+    # Versioned data is inlined according to the size of each erasure shard.
+    if spec.non_inline_bytes <= data_shards * (16 * 1024):
+        raise ValueError("non_inline_bytes must exceed the versioned inline threshold per data shard")
 
 
 def render_systemd_env(env: Mapping[str, str]) -> str:

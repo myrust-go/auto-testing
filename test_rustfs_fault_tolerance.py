@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -513,6 +514,16 @@ class FaultToleranceHarnessTests(unittest.TestCase):
                 else:
                     for name, contents in retained.items():
                         self.assertEqual((evidence / name).read_text(), contents)
+
+    def test_full_matrix_workflow_accepts_the_registered_topologies(self) -> None:
+        result = self.run_bash('printf "%s\\n" "${MATRIX_TOPOS[@]}"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        topologies = [tuple(map(int, spec.split("x"))) for spec in result.stdout.splitlines()]
+        total = sum((nodes * disks // 2) * 2 * (nodes + 1) for nodes, disks in topologies)
+        workflow = (ROOT / ".github/workflows/rustfs-fault-tolerance-matrix.yml").read_text()
+        limit = re.search(r"^\s*EXPECTED_TOTAL=(\d+)$", workflow, flags=re.MULTILINE)
+        self.assertIsNotNone(limit)
+        self.assertEqual(total, int(limit.group(1)))
 
     def test_matrix_topologies_are_single_pool_expressions(self) -> None:
         # Space-separated per-node ellipses would make each node its own

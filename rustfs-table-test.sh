@@ -37,6 +37,7 @@ SKIP_SMOKE=0
 PASS=0; FAIL=0; UNSUPPORTED=0
 FAILED_TESTS=()
 RUN_ID="$(date -u +%Y%m%d%H%M%S)"
+TABLE_STAGE_NODES=()
 SELECTED_CASES=""
 VALIDATION_CASE=""
 VALIDATION_ARTIFACTS_DIR=""
@@ -215,10 +216,12 @@ remote_root() {
 }
 
 rustfs_table_config() {
+  local volumes="http://rustfs-node{1...4}:9000/data/rustfs{1...4}/mnmd"
+  if [ -n "${VALIDATION_CASE}" ]; then volumes="/data/rustfs{1...4}/table-${RUN_ID}"; fi
   cat <<CFG
 RUSTFS_ACCESS_KEY=${ACCESS_KEY}
 RUSTFS_SECRET_KEY=${SECRET_KEY}
-RUSTFS_VOLUMES="http://rustfs-node{1...4}:9000/data/rustfs{1...4}/mnmd"
+RUSTFS_VOLUMES="${volumes}"
 RUSTFS_ADDRESS=":9000"
 RUSTFS_CONSOLE_ADDRESS=":9001"
 RUSTFS_CONSOLE_ENABLE=true
@@ -228,8 +231,20 @@ CFG
 }
 
 setup_environment() {
-  local v
+  local v data_dir=mnmd
+  if [ -n "${VALIDATION_CASE}" ]; then NODES=("${NODES[0]}"); fi
   for v in "${NODES[@]}"; do
+    if [ -n "${VALIDATION_CASE}" ]; then
+      data_dir="table-${RUN_ID}"
+      remote_root "${v}" <<EOF || die "could not reserve table test directories on ${v}"
+set -eu
+for drive in /data/rustfs{1..4}; do
+  test -d "\${drive}" && test ! -e "\${drive}/${data_dir}" && test ! -L "\${drive}/${data_dir}" || exit 1
+done
+mkdir -m 0700 "/data/rustfs1/.table-owner-${RUN_ID}"
+EOF
+      TABLE_STAGE_NODES+=("${v}")
+    fi
     remote_root "${v}" <<EOF || die "install failed on ${v}"
 set -euo pipefail
 pkg_dir="/data/rustfs1"
@@ -238,9 +253,10 @@ mkdir -p "\${pkg_dir}"
 trap 'rm -f "\${pkg_tmp}"' EXIT
 curl --fail --show-error --location --retry 3 --retry-all-errors \
   --connect-timeout 15 --max-time 600 -o "\${pkg_tmp}" '${PACKAGE_URL}'
+if [ -n '${VALIDATION_CASE}' ]; then touch "/data/rustfs1/.table-owner-${RUN_ID}/install-started"; fi
 dpkg -i --force-confold "\${pkg_tmp}" >/dev/null
-mkdir -p /data/rustfs{1..4}/mnmd
-chown -R rustfs:rustfs /data/rustfs{1..4}/mnmd
+mkdir -p /data/rustfs{1..4}/${data_dir}
+chown -R rustfs:rustfs /data/rustfs{1..4}/${data_dir}
 EOF
   done
   write_node_config() {
@@ -285,16 +301,24 @@ EOF
 
 teardown_environment() {
   local v
-  local clean_pids=()
-  for v in "${NODES[@]}"; do
-    remote_root "${v}" <<'EOF' &
-systemctl stop rustfs 2>/dev/null || true
-dpkg -P rustfs >/dev/null 2>&1 || true
-rm -rf /data/rustfs{1..4}/mnmd /etc/default/rustfs
+  for v in "${TABLE_STAGE_NODES[@]}"; do
+    remote_root "${v}" <<EOF || return 1
+set -eu
+owner=/data/rustfs1/.table-owner-${RUN_ID}
+[ -d "\${owner}" ] || exit 0
+if [ ! -f "\${owner}/install-started" ]; then rmdir "\${owner}"; exit; fi
+if systemctl is-active --quiet rustfs; then systemctl stop rustfs; fi
+if dpkg-query -W -f='\${db:Status-Status}' rustfs 2>/dev/null | grep -Eq '^(installed|config-files)$'; then
+  dpkg -P rustfs >/dev/null
+fi
+rm -rf /data/rustfs{1..4}/table-${RUN_ID}
+for drive in /data/rustfs{1..4}; do test ! -e "\${drive}/table-${RUN_ID}"; done
+if systemctl is-active --quiet rustfs; then exit 1; fi
+rm "\${owner}/install-started"
+rmdir "\${owner}"
 EOF
-    clean_pids+=("$!")
   done
-  wait "${clean_pids[@]}"
+  TABLE_STAGE_NODES=()
   log "environment torn down"
 }
 
@@ -312,12 +336,12 @@ test_tbl101() {
   python3 "${SCRIPT_DIR}/scripts/prepare_table_smoke.py" check --smoke-script "${SMOKE_SCRIPT}" \
     || return 1
   echo "tbl101: smoke script ok, creating venv"
-  local venv="/tmp/tbl-venv-${RUN_ID}"
-  if ! python3 -m venv "${venv}" >/tmp/tbl-venv-err.log 2>&1; then
-    echo "tbl101: venv create failed, installing python3-venv: $(head -3 /tmp/tbl-venv-err.log)"
+  local venv="${TEST_TMP}/venv" venv_log="${TEST_TMP}/venv.log"
+  if ! python3 -m venv "${venv}" >"${venv_log}" 2>&1; then
+    echo "tbl101: venv create failed, installing python3-venv: $(head -3 "${venv_log}")"
     "${LOCAL_SUDO[@]}" apt-get install -y python3-venv >/dev/null 2>&1 || true
-    python3 -m venv "${venv}" >>/tmp/tbl-venv-err.log 2>&1 \
-      || { echo "tbl101: venv create failed twice: $(tail -3 /tmp/tbl-venv-err.log)"; return 2; }
+    python3 -m venv "${venv}" >>"${venv_log}" 2>&1 \
+      || { echo "tbl101: venv create failed twice: $(tail -3 "${venv_log}")"; return 2; }
   fi
   "${venv}/bin/pip" install -q 'pyiceberg[pyarrow]' boto3 >/dev/null 2>&1 || { echo "pip install failed"; return 2; }
   RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" RUSTFS_ENDPOINT="${API_ENDPOINT}" \
@@ -328,11 +352,15 @@ test_tbl101() {
 }
 
 # ==================== TBL-102: enable + get table bucket ====================
-test_tbl102() {
+create_table_bucket() {
   aws_run s3api create-bucket --bucket "${bucket}"
   [ "${AWS_CODE}" -eq 0 ] || { echo "create-bucket failed: ${AWS_OUT}"; return 1; }
   REST_OUT="$(signed_rest PUT "${REST_PATH}/v1/buckets/${bucket}")"
   [ "$(rest_code)" = "200" ] || { echo "enable table bucket HTTP $(rest_code): $(rest_body)"; return 1; }
+}
+
+test_tbl102() {
+  create_table_bucket || return 1
   REST_OUT="$(signed_rest GET "${REST_PATH}/v1/buckets/${bucket}")"
   [ "$(rest_code)" = "200" ] || { echo "get table bucket HTTP $(rest_code): $(rest_body)"; return 1; }
   # enabling a table bucket on a missing bucket must fail with a 4xx
@@ -434,7 +462,7 @@ test_tbl105() {
   local conflict='{"identifier":{"namespace":[],"name":"cas"},"requirements":[],"updates":[],"version-token":"bogus-token-000"}'
   REST_OUT="$(signed_rest POST "${tbl_path}/cas" "$conflict")"
   case "$(rest_code)" in
-    4*|5*) printf '%s' "$(rest_body)" | grep -qiE 'commit|conflict|token|version' || { echo "conflict body unclear: $(rest_body)"; return 1; } ;;
+    4*) printf '%s' "$(rest_body)" | grep -qiE 'commit|conflict|token|version' || { echo "conflict body unclear: $(rest_body)"; return 1; } ;;
     *) echo "commit with bogus token returned $(rest_code) (want 4xx): $(rest_body)"; return 1 ;;
   esac
   REST_OUT="$(signed_rest DELETE "${tbl_path}/cas")"; REST_OUT="$(signed_rest DELETE "${ns_path}/${ns2}")"
@@ -468,7 +496,7 @@ test_tbl107() {
 # ==================== Main ====================
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   TEST_TMP="$(mktemp -d /tmp/rustfs-table-test.XXXXXX)"
-  trap 'cleanup_all; rm -rf "${TEST_TMP}"' EXIT
+  trap 'exit_code=$?; if (( ${#TABLE_STAGE_NODES[@]} )); then teardown_environment || exit_code=1; fi; rm -rf "${TEST_TMP}"; exit "${exit_code}"' EXIT
   if [ -n "${LOG_FILE}" ]; then
     mkdir -p "$(dirname "${LOG_FILE}")"
     exec > >(tee -a "${LOG_FILE}") 2>&1
@@ -479,20 +507,30 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then validation_prepare; fi
   [ "${DRY_RUN}" -eq 0 ] && setup_environment
   if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
-    VALIDATION_BINARY_SHA256="$(remote "${NODES[0]}" "sha256sum /usr/bin/rustfs" | awk '{print $1}')"
+    VALIDATION_BINARY_SHA256="$(remote "${NODES[0]}" 'sudo -n sha256sum /proc/$(systemctl show -p MainPID --value rustfs)/exe' | awk '{print $1}')"
     [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installed binary SHA-256 unavailable"
+    if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then
+      RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" python3 "${SCRIPT_DIR}/scripts/validation_topology.py" \
+        --endpoint="${API_ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
+        --output "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/topology.json" || warn "running topology could not be verified"
+    fi
     validation_write_result RUNNING "validation case started" PENDING
   fi
 
   run_test TBL-101 "PyIcebergEndToEnd"            test_tbl101
   run_test TBL-102 "EnableAndGetTableBucket"      test_tbl102
+  if [ "${DRY_RUN}" -eq 0 ] && [ -n "${SELECTED_CASES}" ] && [[ ",${SELECTED_CASES}," != *,TBL-102,* ]]; then
+    case ",${SELECTED_CASES}," in
+      *,TBL-103,*|*,TBL-105,*|*,TBL-107,*) create_table_bucket || die "failed to prepare table bucket" ;;
+    esac
+  fi
   run_test TBL-103 "NamespaceAndTableCrud"        test_tbl103
   run_test TBL-104 "ReservedPrefixProtection"     test_tbl104
   run_test TBL-106 "CompatPrefixAndConfig"        test_tbl106
   run_test TBL-107 "TableBucketListIsolation"     test_tbl107
   run_test TBL-105 "CommitCasConflict"            test_tbl105
 
-  cleanup_all
+  if [ "${DRY_RUN}" -eq 0 ]; then cleanup_all; fi
   log "table suite: ${PASS} passed, ${FAIL} failed, ${UNSUPPORTED} unsupported"
   [ "${FAIL}" -eq 0 ] || printf 'failed: %s\n' "${FAILED_TESTS[*]}"
   [ "${DRY_RUN}" -eq 0 ] || exit 0
@@ -500,7 +538,10 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     evidence_dir="${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}"
     mkdir -p "${evidence_dir}"
     cp "${TEST_TMP}/table-test.out" "${evidence_dir}/test.log"
-    if [ "${FAIL}" -eq 0 ] && [ "${UNSUPPORTED}" -eq 0 ]; then
+    if ! teardown_environment; then
+      validation_write_result INFRA_ERROR "table environment cleanup failed" FAIL
+      exit 1
+    elif [ "${FAIL}" -eq 0 ] && [ "${UNSUPPORTED}" -eq 0 ]; then
       validation_write_result PASS "" PASS
     else
       validation_write_result FAIL "case failed or unsupported; inspect evidence" PASS
