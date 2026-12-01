@@ -209,6 +209,9 @@ The public-probe column identifies executable probes in this repository. USAGE-0
 | USAGE-20 | Object/prefix collision, versions, markers and payloads | Marker-only keys remain an explicit follow-up fixture |
 | USAGE-21 | None | Local wrapper identity at distributed startup, recovery after retirement and exact durable totals |
 | USAGE-22 | Read the first converged usage after a large checkpoint restore | Standalone Helm pod, read-only root and a seeded data volume |
+| USAGE-23 | None | Signed remote scanner progress across worker and leader local publication epochs |
+
+Run USAGE-23 with `--execution native --cases USAGE-23`. Bind `USAGE-23-A01` to the exact candidate scanner test `remote_scanner::stream::tests::durable_progress::durable_progress_requires_negotiation_exact_scope_mac_and_eof`. The test feeds signed receipts through the production receiver and checks that valid partial progress is accepted with and without a companion observation. It also checks that a companion observation with a different epoch than the receipt is rejected. The receiver fixture uses in-memory streams.
 
 Bind `USAGE-21-A01` to `scanner_io::tests::local_drive_recovery::issue_9469_recovers_retired_wrapper_before_first_object` in the candidate's `rustfs-scanner` test binary. The test replaces the retired wrapper with one that has the same persisted format identity. It requires two total attempts, reloads a completed bucket cache with three objects and 21 logical bytes, and emits the cleanup milestone after removing its temporary data.
 

@@ -4917,6 +4917,30 @@
             ],
             "case_ids": []
           }
+        },
+        {
+          "id": "scanner.usage-23-remote-progress-local-epoch",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "native-test"
+          ],
+          "assertions": [
+            "A signed receipt for durable partial progress is accepted when only the worker and leader publication epochs differ. A companion observation retains the worker identity and is rejected if its epoch differs from the receipt."
+          ],
+          "probes": {
+            "designCode": "USAGE-23",
+            "procedure": "docs/scanner-usage-validation.md",
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/validation_scanner_usage/run_case.sh",
+            "publicScenario": null
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-usage-test.sh"
+            ],
+            "case_ids": []
+          }
         }
       ]
     },
