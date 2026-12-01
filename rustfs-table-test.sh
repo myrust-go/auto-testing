@@ -363,9 +363,9 @@ test_tbl102() {
   create_table_bucket || return 1
   REST_OUT="$(signed_rest GET "${REST_PATH}/v1/buckets/${bucket}")"
   [ "$(rest_code)" = "200" ] || { echo "get table bucket HTTP $(rest_code): $(rest_body)"; return 1; }
-  # enabling a table bucket on a missing bucket must fail with a 4xx
+  # enabling a table bucket on a missing bucket must fail with a 4xx (never 5xx)
   REST_OUT="$(signed_rest PUT "${REST_PATH}/v1/buckets/${bucket}-does-not-exist")"
-  case "$(rest_code)" in 4*|5*) : ;; *) echo "enable on missing bucket returned $(rest_code) (want 4xx/5xx)"; return 1 ;; esac
+  case "$(rest_code)" in 4*) : ;; *) echo "enable on missing bucket returned $(rest_code) (want 4xx): $(rest_body)"; return 1 ;; esac
   return 0
 }
 

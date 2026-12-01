@@ -412,6 +412,51 @@
       "origin": "baseline"
     },
     {
+      "workflow": ".github/workflows/rustfs-validation-heal-sweep.yml",
+      "name": "RustFS Validation Heal Sweep",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [
+        "0 7 * * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "result_owner": "rustfs-validation-heal-sweep.yml",
+      "disposition": "Nightly full-catalog Heal validation sweep on the shared fleet",
+      "failure_owner": "watchdog",
+      "origin": "baseline"
+    },
+    {
+      "workflow": ".github/workflows/rustfs-node-replacement-test.yml",
+      "name": "RustFS XFS Node Replacement Test",
+      "roles": [
+        "manual"
+      ],
+      "events": [
+        "workflow_dispatch"
+      ],
+      "cadence": "event",
+      "timezone": "UTC",
+      "schedule": [],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "none",
+      "result_owner": "rustfs-node-replacement-test.yml",
+      "disposition": "Manual XFS node-replacement verification on GitHub-hosted runners",
+      "monitor_reason": "Operator-triggered XFS node-replacement check has no periodic freshness obligation.",
+      "origin": "baseline"
+    },
+    {
       "workflow": ".github/workflows/functional-chain-health.yml",
       "name": "Functional chain health",
       "roles": [

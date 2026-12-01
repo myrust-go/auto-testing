@@ -607,8 +607,10 @@ parser.add_argument('path')
 parser.add_argument('-H', dest='headers', action='append', default=[])
 parser.add_argument('--data')
 parser.add_argument('--presign', action='store_true')
+parser.add_argument('--amz-date')
+parser.add_argument('--tamper-signature', action='store_true')
 args = parser.parse_args()
-amz_date = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+amz_date = args.amz_date or datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
 date_stamp = amz_date[:8]
 scope = f'{date_stamp}/{args.region}/s3/aws4_request'
 headers = {'host': urlsplit(args.endpoint).netloc}
@@ -648,6 +650,9 @@ key = ('AWS4' + os.environ['S3_SECRET_KEY']).encode()
 for value in (date_stamp, args.region, 's3', 'aws4_request'):
     key = hmac.new(key, value.encode(), hashlib.sha256).digest()
 signature = hmac.new(key, string_to_sign.encode(), hashlib.sha256).hexdigest()
+if args.tamper_signature:
+    flipped = '0' if signature[-1] != '0' else '1'
+    signature = signature[:-1] + flipped
 if args.presign:
     canonical_query += '&X-Amz-Signature=' + signature
 else:
@@ -2354,14 +2359,15 @@ test_s3c802() {
 test_s3c803() {
   new_bucket "s3c803-b1" || return 1
   aws_run s3api get-bucket-policy-status --bucket "s3c803-b1"
-  assert_aws_ok || return 1
-  printf '%s' "${AWS_OUT}" | jq -e '.PolicyStatus.IsPublic == false' >/dev/null || { echo "no-policy bucket should be not public: ${AWS_OUT}"; return 1; }
+  assert_aws_ok || { rm_bucket "s3c803-b1"; return 1; }
+  printf '%s' "${AWS_OUT}" | jq -e '.PolicyStatus.IsPublic == false' >/dev/null || { echo "no-policy bucket should be not public: ${AWS_OUT}"; rm_bucket "s3c803-b1"; return 1; }
   aws_run s3api put-bucket-policy --bucket "s3c803-b1" \
     --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::s3c803-b1/*"}]}'
+  assert_aws_ok || { rm_bucket "s3c803-b1"; return 1; }
   aws_run s3api get-bucket-policy-status --bucket "s3c803-b1"
-  local pub
-  pub="$(printf '%s' "${AWS_OUT}" | jq -r '.PolicyStatus.IsPublic')"
-  echo "note: policy-status IsPublic=${pub} (AWS would report true for a public policy)"
+  assert_aws_ok || { rm_bucket "s3c803-b1"; return 1; }
+  printf '%s' "${AWS_OUT}" | jq -e '.PolicyStatus.IsPublic == true' >/dev/null \
+    || { echo "public bucket policy should report IsPublic=true: ${AWS_OUT}"; rm_bucket "s3c803-b1"; return 1; }
   rm_bucket "s3c803-b1"
 }
 
@@ -2687,15 +2693,23 @@ test_s3c1001() {
   new_bucket "s3c1001-b1" || return 1
   make_test_file ${TEST_TMP}/s3c-v 512
   aws_run s3api put-object --bucket "s3c1001-b1" --key f --body ${TEST_TMP}/s3c-v
-  assert_aws_ok || return 1
-  # clock skew > 15 min -> RequestTimeTooSkewed
+  assert_aws_ok || { rm_bucket "s3c1001-b1"; return 1; }
+  # 1) Clock skew > 15 min (+1 hour SigV4-signed request) -> HTTP 403 RequestTimeTooSkewed
   local fake_date code
-  fake_date="$(utc_after 1 '%Y%m%dT%H%M%SZ')" || return 1
-  code="$(AWS_ACCESS_KEY_ID="${ACCESS_KEY}" AWS_SECRET_ACCESS_KEY="${SECRET_KEY}" AWS_DEFAULT_REGION="${REGION}" \
-    aws --endpoint-url "${ENDPOINT}" s3api head-object --bucket "s3c1001-b1" --key f 2>&1 | head -c 200; echo rc=$?)"
-  # tampered signature
-  aws_run s3api head-object --bucket "s3c1001-b1" --key f --no-sign-request
-  assert_aws_fails_with "403|AccessDenied|SignatureDoesNotMatch|InvalidAccessKeyId" || return 1
+  fake_date="$(utc_after 1 '%Y%m%dT%H%M%SZ')" || { rm_bucket "s3c1001-b1"; return 1; }
+  code="$(s3_signed_curl GET "/s3c1001-b1/f" --amz-date "${fake_date}")"
+  if [ "${code}" != "403" ] || ! grep -qiE 'RequestTimeTooSkewed' "${TEST_TMP}/curl.out"; then
+    echo "skewed SigV4 request expected 403 RequestTimeTooSkewed, got HTTP ${code}: $(head -c 300 "${TEST_TMP}/curl.out")"
+    rm_bucket "s3c1001-b1"
+    return 1
+  fi
+  # 2) Genuinely tampered SigV4 Authorization signature -> HTTP 403 SignatureDoesNotMatch
+  code="$(s3_signed_curl GET "/s3c1001-b1/f" --tamper-signature)"
+  if [ "${code}" != "403" ] || ! grep -qiE 'SignatureDoesNotMatch' "${TEST_TMP}/curl.out"; then
+    echo "tampered SigV4 signature expected 403 SignatureDoesNotMatch, got HTTP ${code}: $(head -c 300 "${TEST_TMP}/curl.out")"
+    rm_bucket "s3c1001-b1"
+    return 1
+  fi
   rm_bucket "s3c1001-b1"
 }
 
@@ -2736,27 +2750,72 @@ test_s3c1003() {
 test_s3c1004() {
   new_bucket "s3c1004-b1" || return 1
   make_test_file ${TEST_TMP}/s3c-v 512
-  local policy b64 sig
-  policy="$(printf '{"expiration":"2099-12-31T00:00:00Z","conditions":[{"bucket":"s3c1004-b1"},{"key":"post/f"},["content-length-range",0,1048576]]}' | base64 -w0)"
-  sig="$(printf '%s' "${policy}" | openssl dgst -sha1 -hmac "${SECRET_KEY}" -binary | base64)"
-  local code
-  code="$(curl -s -o "${TEST_TMP}/post.out" -w '%{http_code}' -F "key=post/f" -F "policy=${policy}" \
-    -F "x-amz-algorithm=AWS4-HMAC-SHA256" -F "x-amz-credential=${ACCESS_KEY}/20990101/us-east-1/s3/aws4_request" \
-    -F "AWSAccessKeyId=${ACCESS_KEY}" -F "signature=${sig}" \
+  local signed_fields policy amz_date credential sig bad_sig code
+  signed_fields="$(S3_ACCESS_KEY="${ACCESS_KEY}" S3_SECRET_KEY="${SECRET_KEY}" \
+    python3 - "s3c1004-b1" "post/f" "${REGION}" <<'PY_POST'
+import base64, datetime, hashlib, hmac, json, os, sys
+
+bucket, key, region = sys.argv[1], sys.argv[2], sys.argv[3]
+ak, sk = os.environ["S3_ACCESS_KEY"], os.environ["S3_SECRET_KEY"]
+now = datetime.datetime.now(datetime.timezone.utc)
+amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+date_stamp = amz_date[:8]
+exp = (now + datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+credential = f"{ak}/{date_stamp}/{region}/s3/aws4_request"
+doc = {
+    "expiration": exp,
+    "conditions": [
+        {"bucket": bucket},
+        {"key": key},
+        {"x-amz-algorithm": "AWS4-HMAC-SHA256"},
+        {"x-amz-credential": credential},
+        {"x-amz-date": amz_date},
+        ["content-length-range", 0, 1048576],
+    ],
+}
+policy_b64 = base64.b64encode(json.dumps(doc, separators=(",", ":")).encode("utf-8")).decode("ascii")
+k = ("AWS4" + sk).encode("utf-8")
+for part in (date_stamp, region, "s3", "aws4_request"):
+    k = hmac.new(k, part.encode("utf-8"), hashlib.sha256).digest()
+sig = hmac.new(k, policy_b64.encode("ascii"), hashlib.sha256).hexdigest()
+bad_sig = sig[:-1] + ("0" if sig[-1] != "0" else "1")
+print(f"{policy_b64}\t{amz_date}\t{credential}\t{sig}\t{bad_sig}")
+PY_POST
+  )" || { rm_bucket "s3c1004-b1"; return 1; }
+  IFS=$'\t' read -r policy amz_date credential sig bad_sig <<<"${signed_fields}"
+
+  code="$(curl -s -o "${TEST_TMP}/post.out" -w '%{http_code}' \
+    -F "key=post/f" \
+    -F "policy=${policy}" \
+    -F "x-amz-algorithm=AWS4-HMAC-SHA256" \
+    -F "x-amz-credential=${credential}" \
+    -F "x-amz-date=${amz_date}" \
+    -F "x-amz-signature=${sig}" \
     -F "file=@${TEST_TMP}/s3c-v" "${ENDPOINT}/s3c1004-b1")"
-  # Accept 204/201 (success) or 403 (signature mismatch is still a valid S3 semantic check);
-  # the acceptance is "policy-conforming forms return 204; out-of-range fields return 403".
-  if [ "${code}" = "204" ] || [ "${code}" = "201" ]; then
-    aws_run s3api head-object --bucket "s3c1004-b1" --key post/f
-    assert_aws_ok || return 1
-  elif [ "${code}" = "403" ]; then
-    echo "POST policy rejected with 403 (signature validation)"
-  elif [ "${code}" = "400" ]; then
-    echo "note: POST policy upload rejected with 400 ($(head -c 200 "${TEST_TMP}/post.out")) — treating as unsupported"
+  if [ "${code}" != "204" ] && [ "${code}" != "201" ]; then
+    echo "valid SigV4 POST policy upload failed with HTTP ${code}: $(head -c 300 "${TEST_TMP}/post.out")"
     rm_bucket "s3c1004-b1"
-    return 2
-  else
-    echo "POST policy upload returned unexpected ${code}: $(head -c 300 "${TEST_TMP}/post.out")"
+    return 1
+  fi
+  aws_run s3api head-object --bucket "s3c1004-b1" --key post/f
+  assert_aws_ok || { rm_bucket "s3c1004-b1"; return 1; }
+  aws_run s3api get-object --bucket "s3c1004-b1" --key post/f "${TEST_TMP}/post-dl"
+  assert_aws_ok || { rm_bucket "s3c1004-b1"; return 1; }
+  [ "$(md5_of_file "${TEST_TMP}/post-dl")" = "$(md5_of_file "${TEST_TMP}/s3c-v")" ] \
+    || { echo "POST uploaded object MD5 mismatch"; rm_bucket "s3c1004-b1"; return 1; }
+
+  # Negative: tampered SigV4 POST signature must be rejected with HTTP 403
+  code="$(curl -s -o "${TEST_TMP}/post-bad.out" -w '%{http_code}' \
+    -F "key=post/f" \
+    -F "policy=${policy}" \
+    -F "x-amz-algorithm=AWS4-HMAC-SHA256" \
+    -F "x-amz-credential=${credential}" \
+    -F "x-amz-date=${amz_date}" \
+    -F "x-amz-signature=${bad_sig}" \
+    -F "file=@${TEST_TMP}/s3c-v" "${ENDPOINT}/s3c1004-b1")"
+  if [ "${code}" != "403" ]; then
+    echo "tampered SigV4 POST policy upload expected HTTP 403, got ${code}: $(head -c 300 "${TEST_TMP}/post-bad.out")"
+    rm_bucket "s3c1004-b1"
     return 1
   fi
   rm_bucket "s3c1004-b1"
@@ -2892,24 +2951,35 @@ test_s3c1103() {
 
 test_s3c1104() {
   new_bucket "s3c1104-b1" || return 1
-  make_test_file "${TEST_TMP}/s3c-v" 1024 || return 1
-  local alg field checksum
+  make_test_file "${TEST_TMP}/s3c-v" 1024 || { rm_bucket "s3c1104-b1"; return 1; }
+  local alg field checksum code
   for alg in CRC32 CRC32C SHA1 SHA256 CRC64NVME; do
     field="Checksum${alg}"
     aws_run s3api put-object --bucket "s3c1104-b1" --key "f-${alg}" --body "${TEST_TMP}/s3c-v" --checksum-algorithm "${alg}"
-    assert_aws_ok "PUT with ${alg}" || return 1
+    assert_aws_ok "PUT with ${alg}" || { rm_bucket "s3c1104-b1"; return 1; }
     checksum="$(jq -er --arg field "${field}" '.[$field] | strings | select(length > 0)' <<< "${AWS_OUT}")" \
-      || { echo "PUT omitted ${field}"; return 1; }
+      || { echo "PUT omitted ${field}"; rm_bucket "s3c1104-b1"; return 1; }
     aws_run s3api head-object --bucket "s3c1104-b1" --key "f-${alg}" --checksum-mode ENABLED
-    assert_aws_ok "HEAD with checksum mode" || return 1
+    assert_aws_ok "HEAD with checksum mode" || { rm_bucket "s3c1104-b1"; return 1; }
     jq -e --arg field "${field}" --arg checksum "${checksum}" \
       '.[$field] == $checksum' <<< "${AWS_OUT}" >/dev/null \
-      || { echo "HEAD ${field} differs from the PUT checksum"; return 1; }
+      || { echo "HEAD ${field} differs from the PUT checksum"; rm_bucket "s3c1104-b1"; return 1; }
     aws_run s3api get-object --bucket "s3c1104-b1" --key "f-${alg}" --checksum-mode ENABLED "${TEST_TMP}/s3c-checksum-dl"
-    assert_aws_ok "GET with checksum mode" || return 1
+    assert_aws_ok "GET with checksum mode" || { rm_bucket "s3c1104-b1"; return 1; }
     cmp -s "${TEST_TMP}/s3c-v" "${TEST_TMP}/s3c-checksum-dl" \
-      || { echo "GET payload mismatch for ${alg}"; return 1; }
+      || { echo "GET payload mismatch for ${alg}"; rm_bucket "s3c1104-b1"; return 1; }
   done
+  # Negative: mismatched SHA256 checksum header must be rejected with HTTP 400 BadDigest/InvalidDigest
+  code="$(s3_signed_curl PUT "/s3c1104-b1/f-bad-sha256" \
+    -H "x-amz-checksum-sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" \
+    --data "${TEST_TMP}/s3c-v")"
+  if [ "${code}" != "400" ] || ! grep -qiE 'BadDigest|InvalidDigest|InvalidRequest|Checksum' "${TEST_TMP}/curl.out"; then
+    echo "corrupted x-amz-checksum-sha256 expected HTTP 400 BadDigest/InvalidDigest, got HTTP ${code}: $(head -c 300 "${TEST_TMP}/curl.out")"
+    rm_bucket "s3c1104-b1"
+    return 1
+  fi
+  aws_run s3api head-object --bucket "s3c1104-b1" --key f-bad-sha256
+  assert_aws_fails_with "404" || { echo "object stored despite corrupted checksum"; rm_bucket "s3c1104-b1"; return 1; }
   rm_bucket "s3c1104-b1"
 }
 

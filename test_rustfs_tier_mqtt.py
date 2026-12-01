@@ -240,6 +240,56 @@ print('unrelated startup configuration do-not-copy-that')
             self.assertIn("primary:mqtt: initialization failed", text)
             self.assertNotIn("do-not-copy", text)
 
+    def test_aud106_waits_for_audit_and_rejects_leaked_presigned_signature(self):
+        result = self.run_shell("""
+new_bucket() { :; }
+rm_bucket() { :; }
+make_test_file() { printf 'x' > "$1"; }
+aws_run() { AWS_CODE=0; AWS_OUT='{}'; }
+aws() { echo "http://source.test:9000/aud106-b1/f1?X-Amz-Signature=0123456789abcdef0123456789abcdef"; }
+curl() { printf '200'; }
+wait_audit() {
+  printf '{"bucket":"aud106-b1","query":"X-Amz-Signature=0123456789abcdef0123456789abcdef"}\\n' > "${AUDIT_EVENTS}"
+  return 0
+}
+test_aud106
+""")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("leaks raw X-Amz-Signature", result.stdout)
+
+    def test_tier102_fails_when_bad_credentials_accepted(self):
+        result = self.run_shell("""
+rc_run() { RC_CODE=0; RC_OUT='{"name":"WARM","secretKey": "REDACTED"}'; }
+admin_api() { printf '200' > "${ADMIN_API_CODE_FILE}"; printf '{"secretKey":"REDACTED"}'; }
+add_tier() { RC_CODE=0; RC_OUT='added'; }
+remove_tier() { return 0; }
+test_tier102
+""")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid credentials unexpectedly succeeded", result.stdout)
+
+    def test_evt103_verifies_mqtt_delivery_in_full_suite(self):
+        result = self.run_shell("""
+VALIDATION_CASE=""
+new_bucket() { :; }
+rm_bucket() { :; }
+make_test_file() { printf 'x' > "$1"; }
+aws_run() { AWS_CODE=0; AWS_OUT='{}'; }
+rc_run() { RC_CODE=0; RC_OUT=''; }
+get_first_arn() { echo "arn:rustfs:sqs::primary:webhook"; }
+get_mqtt_arn() { echo "arn:rustfs:sqs::primary:mqtt"; }
+wait_notify() {
+  printf '{"EventName":"s3:ObjectCreated:Put","bucket":"evt103-b1","key":"a/b.txt","etag":"e1"}\\n' > "${NOTIFY_EVENTS}"
+  return 0
+}
+wait_mqtt() {
+  printf 'rustfs/events {"bucket":"evt103-b1","key":"mqtt/c.txt"}\\n' > "${MQTT_EVENTS}"
+  return 0
+}
+test_evt103
+""")
+        self.assertEqual(result.returncode, 0, result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
