@@ -80,6 +80,7 @@ on:
       - test_validation_scanner_usage.py
       - rustfs-scanner-usage-test.sh
       - scripts/validation_scanner_usage/**
+      - testdata/scanner-usage/**
       - docs/scanner-usage-validation.md
       - test_validation_scanner_all_in_one.py
       - rustfs-scanner-all-in-one-test.sh
@@ -168,6 +169,7 @@ on:
       - test_validation_scanner_usage.py
       - rustfs-scanner-usage-test.sh
       - scripts/validation_scanner_usage/**
+      - testdata/scanner-usage/**
       - docs/scanner-usage-validation.md
       - test_validation_scanner_all_in_one.py
       - rustfs-scanner-all-in-one-test.sh
