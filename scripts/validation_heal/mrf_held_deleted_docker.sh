@@ -122,7 +122,7 @@ capture_held() {
       {nodeId:$node,responsibilityId,bucketIncarnationId,heldSinceMs}'
 }
 capture_held > "$evidence/held-before-delete.json"
-expect_status 204 -X DELETE "$coordinator/$bucket/$key"
+expect_status 204 -X DELETE "${endpoints[1]}/$bucket/$key"
 for endpoint in "${endpoints[@]}"; do
   expect_status 404 -I "$endpoint/$bucket/$key"
 done
@@ -134,28 +134,15 @@ for node in "${containers[@]}"; do
     done
   ' sh "$bucket" "$key"
 done
-capture_held > "$evidence/held-after-delete.json"
-cmp "$evidence/held-before-delete.json" "$evidence/held-after-delete.json"
-
-jq '{nodeId, request:{action:"recheck",responsibilityId,expectedBucketIncarnationId:.bucketIncarnationId}}' \
-  "$evidence/held-after-delete.json" > "$evidence/recheck.json"
-signed -f -H 'Content-Type: application/json' --data-binary @"$evidence/recheck.json" \
-  "$coordinator$route/responsibilities/actions" > "$evidence/action.json"
-jq -e --slurpfile input "$evidence/recheck.json" '
-  .pageComplete and any(.nodes[]; .nodeId == $input[0].nodeId and .state == "ok" and
-    (.reply.action | .responsibilityId == $input[0].request.responsibilityId and
-    .state == "active" and .dataVerified == false and .durableResponsibilityRetained == true))
-' "$evidence/action.json" >/dev/null
-
 discharged='.pageComplete and (.nodes|length) == 3 and all(.nodes[];
   .state == "ok" and .reply.summary.checkpointReadable == true and
   .reply.summary.activeResponsibilityCount == 0 and .reply.summary.heldCount == 0)'
-wait_for 'the exact responsibility to drain' 90 summary_matches "$discharged"
-cp "$evidence/summary.json" "$evidence/after-recheck.json"
+wait_for 'the exact responsibility to drain automatically' 120 summary_matches "$discharged"
+cp "$evidence/summary.json" "$evidence/after-automatic-discharge.json"
 
 docker restart --timeout 3 "${containers[0]}" >/dev/null
 endpoints[0]=$(endpoint_for "${containers[0]}")
 coordinator=${endpoints[0]}
 wait_for 'the restarted coordinator to become ready' 120 all_ready
 wait_for 'the responsibility to remain drained after restart' 35 summary_matches "$discharged"
-echo 'PASS: the deleted object remained held until an exact storage recheck and stayed discharged after restart.'
+echo 'PASS: deletion through a different peer automatically discharged the held responsibility across restart.'
