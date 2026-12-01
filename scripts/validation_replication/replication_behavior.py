@@ -20,7 +20,8 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime, timezone
+UTC = timezone.utc
 from pathlib import Path
 from typing import Any, Callable
 
@@ -3051,7 +3052,6 @@ class ReplicationHarness:
             "completed",
             "complete",
             "success",
-            "failed",
             "cancelled",
             "canceled",
         }
@@ -3060,6 +3060,8 @@ class ReplicationHarness:
         ).lower()
         if not initial_state:
             raise AssertionError(f"site resync status omitted a state: {initial_document}")
+        if initial_state == "failed":
+            raise AssertionError(f"site resync entered failed state: {initial_document}")
 
         if initial_state not in terminal_states:
             status, _, body = self.admin_request(
@@ -3084,6 +3086,8 @@ class ReplicationHarness:
                 _, detail = read_status()
                 document = detail["document"]
                 state = str(document.get("state", document.get("status", ""))).lower()
+                if state == "failed":
+                    raise AssertionError(f"site resync failed while awaiting terminal state: {document}")
                 return state in terminal_states, detail
 
             responses["terminal"] = self.wait_until(

@@ -115,6 +115,53 @@ test_tbl101
             self.assertIn("engine_compatibility.py", result.stderr)
             self.assertNotIn("unexpected-venv", result.stdout)
 
+    def test_tbl102_tbl105_tbl106_reject_5xx_and_tbl105_sends_valid_commit(self):
+        # TBL-102: 500 on missing bucket must fail
+        tbl102_500 = subprocess.run(
+            ["bash", "-c", f'''source "{ROOT / 'rustfs-table-test.sh'}"
+aws_run() {{ AWS_CODE=0; AWS_OUT=''; }}
+signed_rest() {{
+  if [[ "$2" == *"-does-not-exist" ]]; then printf '500\\nInternalError'; else printf '200\\n{{}}'; fi
+}}
+test_tbl102
+'''], capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(tbl102_500.returncode, 0)
+
+        # TBL-105: sends valid commit first (200), then rejects 500 on bogus token, accepts 409
+        for conflict_code, expect_ok in (("500", False), ("409", True)):
+            with self.subTest(conflict_code=conflict_code), tempfile.TemporaryDirectory() as td:
+                calls = Path(td) / "calls"
+                res = subprocess.run(
+                    ["bash", "-c", f'''source "{ROOT / 'rustfs-table-test.sh'}"
+signed_rest() {{
+  printf '%s %s %s\\n' "$1" "$2" "${{3:-}}" >> "{calls}"
+  if [[ "$2" == */namespaces ]]; then printf '200\\n{{}}'
+  elif [[ "$2" == */tables ]]; then printf '200\\n{{"metadata-location":"s3://b/m.json","version-token":"tok1","metadata":{{"table-uuid":"u-1"}}}}'
+  elif [[ "$1" == POST && "$2" == */tables/cas ]]; then
+    if [[ "${{3:-}}" == *"bogus-token-000"* ]]; then printf '{conflict_code}\\n{{"error":"CommitFailedException conflict"}}'
+    else printf '200\\n{{"metadata-location":"s3://b/m2.json"}}'; fi
+  else printf '204\\n'; fi
+}}
+test_tbl105
+'''], capture_output=True, text=True, timeout=10)
+                if expect_ok:
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                else:
+                    self.assertNotEqual(res.returncode, 0)
+                post_commits = [line for line in calls.read_text().splitlines() if line.startswith("POST ") and "/tables/cas " in line]
+                self.assertEqual(len(post_commits), 2)
+                self.assertIn("tok1", post_commits[0])
+                self.assertIn("bogus-token-000", post_commits[1])
+
+        # TBL-106: 500 on unauthenticated config must fail
+        tbl106_500 = subprocess.run(
+            ["bash", "-c", f'''source "{ROOT / 'rustfs-table-test.sh'}"
+signed_rest() {{ printf '200\\n{{"overrides":{{}}}}'; }}
+curl() {{ printf '500'; }}
+test_tbl106
+'''], capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(tbl106_500.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

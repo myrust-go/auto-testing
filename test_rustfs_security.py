@@ -372,5 +372,45 @@ class DryRunTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class AuthDenialContractTest(unittest.TestCase):
+    def test_assert_aws_denied_rejects_server_and_transport_errors_without_leaking_body(self):
+        helpers = shell_function("aws_error_code") + "\n" + shell_function("assert_aws_denied")
+        canary = "canary-secret-token-9988"
+        for out, expect_ok in (
+            (f"An error occurred (AccessDenied) when calling ListBuckets: {canary}", True),
+            (f"An error occurred (InvalidAccessKeyId) when calling ListBuckets: {canary}", True),
+            (f"An error occurred (InternalError) when calling ListBuckets: {canary}", False),
+            (f"An error occurred (ServiceUnavailable) when calling ListBuckets: {canary}", False),
+            (f"Could not connect to the endpoint URL: http://rustfs-node1:9000/ {canary}", False),
+        ):
+            with self.subTest(out=out):
+                res = subprocess.run(
+                    ["bash", "-c", helpers + '\nassertion_failed=0; AWS_CODE=255; AWS_OUT="$OUT"; assert_aws_denied test AccessDenied InvalidAccessKeyId'],
+                    env={**os.environ, "OUT": out}, capture_output=True, text=True, timeout=10,
+                )
+                combined = res.stdout + res.stderr
+                self.assertNotIn(canary, combined)
+                if expect_ok:
+                    self.assertEqual(res.returncode, 0, combined)
+                else:
+                    self.assertNotEqual(res.returncode, 0, combined)
+
+    def test_oidc_102_requires_400_or_403_and_rejects_500(self):
+        fn = shell_function("case_oidc_102_validate_rejects_bad_config")
+        canary = "canary-oidc-secret-body"
+        for code, expect_ok in (("400", True), ("403", True), ("500", False), ("200", False)):
+            with self.subTest(code=code):
+                res = subprocess.run(
+                    ["bash", "-c", f'assertion_failed=0; admin_api() {{ echo "{canary}"; }}; admin_api_code() {{ echo {code}; }};\n' + fn + '\ncase_oidc_102_validate_rejects_bad_config && [ "$assertion_failed" -eq 0 ]'],
+                    capture_output=True, text=True, timeout=10,
+                )
+                combined = res.stdout + res.stderr
+                self.assertNotIn(canary, combined)
+                if expect_ok:
+                    self.assertEqual(res.returncode, 0, combined)
+                else:
+                    self.assertNotEqual(res.returncode, 0, combined)
+
+
 if __name__ == "__main__":
     unittest.main()
