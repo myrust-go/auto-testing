@@ -1706,13 +1706,18 @@ step9_decommission() {
       after_volumes="${VOLUMES_AFTER_DECOMMISSION_4}"
       expected_remaining=3
     fi
+    local retired="${NODES[0]}" retired_endpoint="${NODE_ENDPOINTS[0]}" node
+    local -a NODES=("${NODES[@]:1}") NODE_ENDPOINTS=("${NODE_ENDPOINTS[@]:1}")
+    local ADMIN_ENDPOINT="${NODE_ENDPOINTS[0]}"
     if [ "${HOT_RELOAD}" -eq 1 ]; then
-      log "decommission done; removing pool ${DECOMMISSION_POOL_ID} via maintenance mode & zero-downtime hot-reload"
-      confirm "About to enter decommission maintenance mode and hot-reload surviving nodes without restarting. Continue?"
-      hot_reload_transition "decommission" "${after_volumes}" "${expected_remaining}" "${NODES[*]:1}" "" "${NODES[*]:1}"
+      log "decommission done; removing pool ${DECOMMISSION_POOL_ID} through hot-reload on the surviving nodes"
+      confirm "About to enter decommission maintenance mode and hot-reload surviving nodes. Continue?"
+      hot_reload_transition "decommission" "${after_volumes}" "${expected_remaining}" "${NODES[*]}" "" "${NODES[*]}"
+      service_action stop "${retired}"
     else
-      log "decommission done; removing pool ${DECOMMISSION_POOL_ID} from all node configs and restarting"
-      confirm "About to update all node configs (remove the decommissioned pool) and restart services. Continue?"
+      log "decommission done; restarting the surviving nodes with the remaining pools"
+      confirm "About to stop the retired node and restart the surviving services. Continue?"
+      service_action stop "${retired}"
       for node in "${NODES[@]}"; do
         write_rustfs_config "${node}" "${after_volumes}"
       done
@@ -1721,6 +1726,7 @@ step9_decommission() {
         wait_service_active "${node}"
       done
     fi
+    (NODES=("${retired}"); NODE_ENDPOINTS=("${retired_endpoint}"); assert_node_not_ready 0)
     verify_stage_readiness "${#NODES[@]}"
     configure_proxy_stage "${#NODES[@]}"
     verify_pools "${expected_remaining}"
@@ -1746,6 +1752,8 @@ step10_survivor_metadata() {
     return 0
   fi
   local body ids probe_bucket="pool-step10-survivor" code node found
+  local -a NODES=("${NODES[@]:1}") NODE_ENDPOINTS=("${NODE_ENDPOINTS[@]:1}")
+  local ADMIN_ENDPOINT="${NODE_ENDPOINTS[0]}"
   # (a) pool ids must stay unique after the removal (the stale-id bug also
   # collided a re-added pool with the survivor's id).
   body="$(admin_api GET /rustfs/admin/v3/pools/list "")"
@@ -1787,11 +1795,7 @@ step10_survivor_metadata() {
     wait_service_active "${node}"
   done
   verify_stage_readiness "${#NODES[@]}"
-  if [ "${#NODES[@]}" -ge 4 ]; then
-    verify_pools 3
-  else
-    verify_pools 2
-  fi
+  verify_pools "${#NODES[@]}"
   body="$(admin_api PUT "/${probe_bucket}" "")"
   code="$(admin_api_code)"
   if [ "${code}" != "200" ] && [ "${code}" != "409" ]; then

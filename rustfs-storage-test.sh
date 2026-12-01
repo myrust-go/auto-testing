@@ -881,8 +881,9 @@ test_stor137() {
     echo "hard quota did not reject a one-byte write above the cap"
     return 1
   fi
-  aws_run s3api list-objects-v2 --bucket "${hard_bucket}"
-  assert_aws_ok && jq -e '.KeyCount == 1 and .Contents[0].Key == "seed" and .Contents[0].Size == 1' <<<"${AWS_OUT}"
+  aws_run s3api list-objects-v2 --no-paginate --bucket "${hard_bucket}"
+  assert_aws_ok && jq -e '.IsTruncated == false and .KeyCount == 1 and (.Contents | length) == 1 and
+    .Contents[0].Key == "seed" and .Contents[0].Size == 1' <<<"${AWS_OUT}"
 }
 
 test_stor134() { # admin usage APIs must respond promptly and converge to actual object counts (#1858 #2232 #5116)

@@ -264,14 +264,15 @@ test_stage_pool_boundaries() (
   DECOMMISSION_POOL_ID=0
 
   ssh() { fail "topology tests must not contact a node"; }
-  service_action() { :; }
-  service_action_all() { :; }
+  service_action() { echo "$2 $1" >> "${fixture}/services"; }
+  service_action_all() { local n; for n in "${NODES[@]}"; do service_action "$1" "${n}"; done; }
   ensure_volume_dirs() { :; }
   start_and_wait_nodes() { :; }
   wait_service_active() { :; }
   wait_decommission() { :; }
   verify_stage_readiness() { :; }
-  configure_proxy_stage() { :; }
+  configure_proxy_stage() { printf '%s ' "${NODE_ENDPOINTS[@]:0:$1}" > "${fixture}/proxy"; }
+  assert_node_not_ready() { printf '%s' "${NODE_ENDPOINTS[$1]}" > "${fixture}/retired"; }
   write_rustfs_config() { printf '%s\n' "$2" > "${fixture}/$1"; }
   verify_pools() { printf '%s\n' "$1" > "${fixture}/pool-count"; }
 
@@ -286,7 +287,20 @@ test_stage_pool_boundaries() (
   esac
 
   assert_eq "${expected_count}" "$(cat "${fixture}/pool-count")" "${stage} expected pool count"
-  for node in "${NODES[@]}"; do
+  local -a configured=("${NODES[@]}")
+  if [ "${stage}" = decommission ]; then
+    configured=("${NODES[@]:1}")
+    [ ! -e "${fixture}/${NODES[0]}" ] || fail "retired node received survivor configuration"
+    assert_eq "${NODE_ENDPOINTS[0]}" "$(cat "${fixture}/retired")" "stopped endpoint"
+    assert_eq 1 "$(grep -cFx "${NODES[0]} stop" "${fixture}/services")" "retired service stop"
+    ! grep -qFx "${NODES[0]} restart" "${fixture}/services" || fail "retired service restarted"
+    grep -Fq "${NODE_ENDPOINTS[1]}" "${fixture}/proxy" || fail "proxy is missing the first survivor"
+    ! grep -Fq "${NODE_ENDPOINTS[0]}" "${fixture}/proxy" || fail "proxy still includes the retired endpoint"
+    for node in "${configured[@]}"; do
+      grep -qFx "${node} restart" "${fixture}/services" || fail "surviving service did not restart"
+    done
+  fi
+  for node in "${configured[@]}"; do
     read -r -a pools < "${fixture}/${node}"
     assert_eq "${expected_count}" "${#pools[@]}" "${stage} ${node} independent pool expressions"
     for ((pool_index = 0; pool_index < expected_count; pool_index++)); do
