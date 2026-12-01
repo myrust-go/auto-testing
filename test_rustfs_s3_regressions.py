@@ -82,6 +82,27 @@ s3_signed_curl() {
         printf '204'
       fi
       ;;
+    1304:PUT:/s3c1304-b1?lifecycle:*)
+      case "$SCENARIO" in
+        xml-200) printf '200' ;;
+        xml-wrong-code)
+          printf '<Error><Code>InternalError</Code></Error>' > "${TEST_TMP}/curl.out"
+          printf '400'
+          ;;
+        *)
+          printf '<Error><Code>MalformedXML</Code></Error>' > "${TEST_TMP}/curl.out"
+          printf '400'
+          ;;
+      esac
+      ;;
+    1304:GET:/s3c1304-b1?list-type=2\&max-keys=notanumber:*)
+      if [ "$SCENARIO" = max-keys-200 ]; then
+        printf '200'
+      else
+        printf '<Error><Code>InvalidArgument</Code></Error>' > "${TEST_TMP}/curl.out"
+        printf '400'
+      fi
+      ;;
     *) echo "unexpected curl call: $*" >&2; return 1 ;;
   esac
 }
@@ -119,6 +140,22 @@ aws_run() {
       if [ "$method" = create-bucket ] && [ "$CASE" = 101 ]; then
         AWS_OUT="{\"Location\":\"/${bucket}\"}"
         [ "$SCENARIO" != missing-location ] || AWS_OUT='{}'
+      fi
+      ;;
+    put-bucket-lifecycle-configuration)
+      if [ "$CASE" = 1304 ]; then
+        case "$SCENARIO" in
+          cli-v223)
+            AWS_CODE=255
+            AWS_OUT="Error parsing parameter '--lifecycle-configuration': Invalid JSON: Expecting value: line 1 column 11"
+            ;;
+          unexpected-ok) AWS_CODE=0; AWS_OUT='{}' ;;
+          wrong-cli-error) AWS_CODE=255; AWS_OUT='An error occurred (AccessDenied): denied' ;;
+          *)
+            AWS_CODE=254
+            AWS_OUT='An error occurred (MalformedXML) when calling the PutBucketLifecycleConfiguration operation: malformed'
+            ;;
+        esac
       fi
       ;;
     head-bucket)
@@ -375,6 +412,14 @@ class HistoricalS3RegressionTest(unittest.TestCase):
         self.assertIn('run_test S3C-1407 "VersionOnlyBucketNotEmpty" test_s3c1407',
                       SCRIPT.read_text())
         self.assertIn('run_test S3C-212 "ReservedStorageNames"    test_s3c212', SCRIPT.read_text())
+
+    def test_s3c1304_accepts_modern_aws_cli_validation_and_checks_wire_xml(self):
+        for scenario in ("success", "cli-v223"):
+            with self.subTest(scenario=scenario):
+                self.assert_case(1304, scenario, True)
+        for scenario in ("unexpected-ok", "wrong-cli-error", "xml-200", "xml-wrong-code", "max-keys-200"):
+            with self.subTest(scenario=scenario):
+                self.assert_case(1304, scenario, False)
 
 
 if __name__ == "__main__":

@@ -1591,6 +1591,14 @@ run_verify_cases() {
   for i in "${!UPGRADE_IDS[@]}"; do run_test "${UPGRADE_IDS[i]}" "${UPGRADE_NAMES[i]}" "${UPGRADE_FUNCTIONS[i]}"; done
 }
 
+# Optional standalone rolling upgrade / rollback / package / MinIO adoption helper
+# (UPG-501..UPG-504). Kept outside UPGRADE_IDS so the 18 catalogued source-suite
+# upgrade procedures remain invariant.
+run_rolling_upgrade_probe() {
+  RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" AWS_DEFAULT_REGION="${REGION}" \
+    python3 "${SCRIPT_DIR}/scripts/rolling_upgrade_rollback.py" "$@"
+}
+
 results_summary() {
   printf '\n========================================\n'
   printf 'RESULTS: PASS=%d FAIL=%d\n' "${PASS}" "${FAIL}"
@@ -1678,6 +1686,7 @@ Usage:
   --ssh-user <user>         SSH user for the test nodes (default: azureuser)
   --log-file <path>         Tee output to a log file
   --artifacts-dir <path>    New directory for seed/delete, phase and cleanup evidence
+  --rolling-probe           Print/invoke the standalone rolling upgrade/rollback runner (scripts/rolling_upgrade_rollback.py)
   --dry-run                 Preview commands without executing them
   -y, --yes                 Skip confirmation prompts
   -h, --help                Show this help
@@ -1704,6 +1713,14 @@ main() {
       --ssh-user) SSH_USER="$1"; shift ;;
       --log-file) LOG_FILE="$1"; shift ;;
       --artifacts-dir) ARTIFACTS_DIR="$1"; shift ;;
+      --rolling-probe)
+        if [ "${DRY_RUN}" -eq 1 ]; then
+          log "DRY-RUN: python3 ${SCRIPT_DIR}/scripts/rolling_upgrade_rollback.py --list-cases"
+          return 0
+        fi
+        run_rolling_upgrade_probe "$@"
+        return $?
+        ;;
       --validation-case)
         case "$1" in
           source-procedure.upgrade.*) VALIDATION_CASE="$1"; SELECTED_CASES="${1##*.}"; SELECTED_CASES="${SELECTED_CASES^^}" ;;

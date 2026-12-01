@@ -682,22 +682,55 @@ admin_policy_detach() { admin_api POST "/rustfs/admin/v3/idp/builtin/policy/deta
 # behavior is still covered by IAM-103 and the policy lifecycle by IAM-106/107.
 
 case_iam_102_user_disable() {
-  local user="sec102u" secret="sec102secret" out
-  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
-  aws_run_as "${user}" "${secret}" -- s3 ls; assert_aws_ok "enabled user works"
-  out="$(admin_api PUT "/rustfs/admin/v3/set-user-status?accessKey=${user}&status=disabled")"; assert_admin_ok 200 "disable"
-  aws_run_as "${user}" "${secret}" -- s3 ls; assert_aws_denied "disabled user denied" InvalidAccessKeyId AccessDenied
-  out="$(admin_api PUT "/rustfs/admin/v3/set-user-status?accessKey=${user}&status=enabled")"; assert_admin_ok 200 "enable"
-  aws_run_as "${user}" "${secret}" -- s3 ls; assert_aws_ok "re-enabled user works"
+  local user="sec102u" secret="sec102secret" result=0
+  admin_user_add "${user}" "${secret}" >/dev/null
+  assert_admin_ok 200 "add-user" || return 1
+  (
+    # Under default-deny IAM policy enforcement, a user with no attached policy
+    # cannot call ListBuckets until granted an explicit policy such as readonly.
+    aws_run_as "${user}" "${secret}" -- s3 ls
+    assert_aws_denied "no-policy user denied ListBuckets" AccessDenied || exit 1
+    admin_policy_attach "${user}" readonly >/dev/null
+    assert_admin_ok 200 "attach readonly" || exit 1
+    aws_run_as "${user}" "${secret}" -- s3 ls
+    assert_aws_ok "enabled user with readonly works" || exit 1
+    admin_api PUT "/rustfs/admin/v3/set-user-status?accessKey=${user}&status=disabled" >/dev/null
+    assert_admin_ok 200 "disable" || exit 1
+    aws_run_as "${user}" "${secret}" -- s3 ls
+    assert_aws_denied "disabled user denied" InvalidAccessKeyId AccessDenied || exit 1
+    admin_api PUT "/rustfs/admin/v3/set-user-status?accessKey=${user}&status=enabled" >/dev/null
+    assert_admin_ok 200 "enable" || exit 1
+    aws_run_as "${user}" "${secret}" -- s3 ls
+    assert_aws_ok "re-enabled user works"
+  ) || result=1
   admin_user_remove "${user}" >/dev/null
+  assert_admin_ok 200 "cleanup sec102 user" || result=1
+  return "${result}"
 }
 
 case_iam_103_delete_invalidates() {
-  local user="sec103u" secret="sec103secret" out
-  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
-  aws_run_as "${user}" "${secret}" -- s3 ls; assert_aws_ok "user works before delete"
-  out="$(admin_user_remove "${user}")"; assert_admin_ok 200 "remove-user"
-  aws_run_as "${user}" "${secret}" -- s3 ls; assert_aws_denied "deleted user denied" InvalidAccessKeyId AccessDenied
+  local user="sec103u" secret="sec103secret" deleted=0 result=0
+  admin_user_add "${user}" "${secret}" >/dev/null
+  assert_admin_ok 200 "add-user" || return 1
+  (
+    aws_run_as "${user}" "${secret}" -- s3 ls
+    assert_aws_denied "no-policy user denied ListBuckets" AccessDenied || exit 1
+    admin_policy_attach "${user}" readonly >/dev/null
+    assert_admin_ok 200 "attach readonly" || exit 1
+    aws_run_as "${user}" "${secret}" -- s3 ls
+    assert_aws_ok "user with readonly works before delete"
+  ) || result=1
+  admin_user_remove "${user}" >/dev/null
+  if assert_admin_ok 200 "remove-user"; then
+    deleted=1
+  else
+    result=1
+  fi
+  if [ "${result}" -eq 0 ] && [ "${deleted}" -eq 1 ]; then
+    aws_run_as "${user}" "${secret}" -- s3 ls
+    assert_aws_denied "deleted user denied" InvalidAccessKeyId AccessDenied || result=1
+  fi
+  return "${result}"
 }
 
 case_iam_105_readonly_boundary() {
