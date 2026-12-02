@@ -106,9 +106,13 @@ def exercise_sts_post(session, endpoint, region, verify, config, s3, suffix):
                     require_absent(s3.head_object, Bucket=bucket, Key=key)
 
 
+def require_returned_arn(arn, service):
+    require(isinstance(arn, str) and bool(arn.strip()), f"{service} create did not return the bucket ARN")
+
+
 def validate_arn(arn, service, region, name):
     pattern = rf"arn:aws[-a-z0-9]*:{service}:{re.escape(region)}:[0-9]{{12}}:bucket/{re.escape(name)}"
-    require(isinstance(arn, str) and re.fullmatch(pattern, arn), f"{service} create did not return the bucket ARN")
+    require(re.fullmatch(pattern, arn), f"{service} returned a bucket ARN that does not match the AWS canonical format")
 
 
 def require_listed(client, operation, result_key, name_key, arn_key, name, expected_arns):
@@ -123,6 +127,9 @@ def exercise_tables(client, region, suffix):
     name = f"sdk-tables-{suffix}"
     result = client.create_table_bucket(name=name)
     arn = result.get("arn")
+    # Tables has no name-based delete operation. Verify the fixture's identity
+    # before passing its ARN to cleanup.
+    require_returned_arn(arn, "s3tables")
     validate_arn(arn, "s3tables", region, name)
     resource = {"tableBucketARN": arn}
     try:
@@ -141,21 +148,25 @@ def exercise_vectors(client, region, suffix):
     name = f"sdk-vectors-{suffix}"
     result = client.create_vector_bucket(vectorBucketName=name)
     arn = result.get("vectorBucketArn")
+    cleanup_resource = {"vectorBucketName": name}
     try:
         require_status(result, 200, "CreateVectorBucket")
-        validate_arn(arn, "s3vectors", region, name)
-        reply = client.get_vector_bucket(vectorBucketArn=arn)
+        require_returned_arn(arn, "s3vectors")
+        resource = {"vectorBucketArn": arn}
+        reply = client.get_vector_bucket(**resource)
         require_status(reply, 200, "GetVectorBucket")
         bucket = reply.get("vectorBucket", {})
         require((bucket.get("vectorBucketName"), bucket.get("vectorBucketArn")) == (name, arn),
                 "GetVectorBucket returned a different bucket")
+        cleanup_resource = resource
         require_listed(client, "list_vector_buckets", "vectorBuckets", "vectorBucketName", "vectorBucketArn",
                        name, [arn])
     finally:
-        require_status(client.delete_vector_bucket(vectorBucketName=name), 200, "DeleteVectorBucket")
-    require_absent(client.get_vector_bucket, vectorBucketArn=arn)
+        require_status(client.delete_vector_bucket(**cleanup_resource), 200, "DeleteVectorBucket")
+    require_absent(client.get_vector_bucket, **resource)
     require_listed(client, "list_vector_buckets", "vectorBuckets", "vectorBucketName", "vectorBucketArn",
                    name, [])
+    validate_arn(arn, "s3vectors", region, name)
 
 
 def run_case(case, endpoint, region, access_key, secret_key, verify):

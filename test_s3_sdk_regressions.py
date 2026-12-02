@@ -113,32 +113,41 @@ class SDKFixture(BaseHTTPRequestHandler):
 
     def vectors(self, path, body):
         operations = json.loads(body)
+        self.server.vector_requests.append((path, operations))
         if path == "/CreateVectorBucket":
             name = operations["vectorBucketName"]
-            arn = f"arn:aws:s3vectors:us-east-1:000000000000:bucket/{name}"
+            arn = f"arn:aws:s3vectors:us-east-1:{self.server.vector_account}:bucket/{name}"
             self.server.vectors[arn] = {"vectorBucketName": name, "vectorBucketArn": arn, "creationTime": 123}
-            self.reply_json(200, {"vectorBucketArn": arn})
+            self.reply_json(200, {} if self.server.omit_vector_arn else {"vectorBucketArn": arn})
         elif path == "/GetVectorBucket":
             bucket = self.server.vectors.get(operations["vectorBucketArn"])
             self.reply_json(200 if bucket else 404, {"vectorBucket": bucket} if bucket else {"message": "Not found"})
         elif path == "/ListVectorBuckets":
             self.reply_json(200, {"vectorBuckets": list(self.server.vectors.values())})
         elif path == "/DeleteVectorBucket":
-            name = operations["vectorBucketName"]
-            self.server.vectors = {arn: item for arn, item in self.server.vectors.items() if item["vectorBucketName"] != name}
+            if "vectorBucketArn" in operations:
+                self.server.vectors.pop(operations["vectorBucketArn"], None)
+            else:
+                name = operations["vectorBucketName"]
+                self.server.vectors = {
+                    arn: item for arn, item in self.server.vectors.items() if item["vectorBucketName"] != name
+                }
             self.reply_json(200, {})
         else:
             self.reply_json(400, {"message": "Wrong vector operation"})
 
 
 @contextmanager
-def fixture(stored_payload=None):
+def fixture(stored_payload=None, vector_account="000000000000", omit_vector_arn=False):
     with ThreadingHTTPServer(("127.0.0.1", 0), SDKFixture) as server:
         server.calls = []
         server.forms = []
         server.objects = {}
         server.tables = {}
         server.vectors = {}
+        server.vector_requests = []
+        server.vector_account = vector_account
+        server.omit_vector_arn = omit_vector_arn
         server.removed_form_bucket = False
         server.stored_payload = stored_payload
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -189,6 +198,32 @@ class SDKContractTest(unittest.TestCase):
             self.assertIn(("POST", "/CreateVectorBucket", "s3vectors"), server.calls)
             self.assertEqual(server.calls.count(("POST", "/ListVectorBuckets", "s3vectors")), 2)
             self.assertIn(("POST", "/DeleteVectorBucket", "s3vectors"), server.calls)
+
+    def test_vector_empty_account_still_exercises_returned_arn_and_fails_aws_format(self):
+        with fixture(vector_account="") as server:
+            code, results = self.run_case(server, cases.VECTORS_CASE)
+            self.assertEqual(code, 1, results)
+            self.assertIn("does not match the AWS canonical format", results[0]["error"])
+            self.assertEqual(server.vectors, {})
+            paths = [path for path, _ in server.vector_requests]
+            self.assertEqual(paths, [
+                "/CreateVectorBucket", "/GetVectorBucket", "/ListVectorBuckets",
+                "/DeleteVectorBucket", "/GetVectorBucket", "/ListVectorBuckets",
+            ])
+            name = server.vector_requests[0][1]["vectorBucketName"]
+            resource = {"vectorBucketArn": f"arn:aws:s3vectors:us-east-1::bucket/{name}"}
+            for index in (1, 3, 4):
+                self.assertEqual(server.vector_requests[index][1], resource)
+
+    def test_vector_create_without_arn_reports_missing_value_and_cleans_up_by_name(self):
+        with fixture(omit_vector_arn=True) as server:
+            code, results = self.run_case(server, cases.VECTORS_CASE)
+            self.assertEqual(code, 1, results)
+            self.assertIn("create did not return the bucket ARN", results[0]["error"])
+            self.assertEqual(server.vectors, {})
+            paths = [path for path, _ in server.vector_requests]
+            self.assertEqual(paths, ["/CreateVectorBucket", "/DeleteVectorBucket"])
+            self.assertEqual(server.vector_requests[0][1], server.vector_requests[1][1])
 
 
 if __name__ == "__main__":
