@@ -131,6 +131,16 @@ Run `python3 scripts/s3_request_id_parity.py --rustfs-bin /absolute/path/to/rust
 
 The S3 script tests run the same live case when `RUSTFS_BIN` points to a candidate binary. Without a binary, CI runs the completion matching and error response tests.
 
+## LIST admission during a slow GET
+
+Case `s3.listing-budget.slow-get` runs a candidate image on a disposable single-drive Docker server. During a rate-limited GET, it checks that the primary GET slot is full, ListObjectsV2 returns the seeded key, and the cluster snapshot reports capacity in the independent LIST budget. It runs over HTTP/1.1 and HTTP/2 and checks that the GET slot reopens after disconnect.
+
+```bash
+scripts/validation_listing/slow_get_budget.sh <rustfs-candidate-image>
+```
+
+Run it with Docker, jq, and an HTTP/2-enabled curl that supports AWS SigV4. The PR Smoke Gate also runs the case when dispatched with a candidate image.
+
 ## MRF long-root refresh compatibility
 
 Run `python3 scripts/mrf_long_root_refresh.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and boto3. The `admin.mrf-long-root-refresh` case starts a four-disk instance with a 257-byte root access key, seeds a committed unbound MRF snapshot, verifies that `POST /rustfs/admin/v4/heal/mrf/responsibilities/actions` `refresh` returns 200 `refreshed`, and checks that `acceptUnverifiedRisk` still caps persisted operator identities at 256 bytes.
