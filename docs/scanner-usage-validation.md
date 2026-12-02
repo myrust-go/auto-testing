@@ -223,6 +223,18 @@ USAGE-02 remains open until C5 and VM acceptance. Default-disabled quantum is
 not completion. Independent prefix certification/replace/ACK is deferred.
 No test in this suite promises ten-minute convergence for arbitrary data size.
 
+### USAGE-18 OTLP projection regression
+
+Run the candidate on a disposable single-node Docker volume, with one OpenTelemetry Collector receiving OTLP/HTTP and exporting Prometheus samples. Seed a quiet bucket and a versioning-suspended bucket with keys across several prefixes. Keep writing and deleting keys in the suspended bucket until `GET /rustfs/admin/v3/datausageinfo` returns a projected snapshot with measurements for both buckets, at least one pending bucket, and convergence false. Collect two copies of that response around a scrape of the Collector. Use a fresh Collector or let old samples expire before capturing the scrape.
+
+```bash
+./rustfs-scanner-usage-test.sh --verify-otlp-projection admin-before.json collector.prom admin-after.json
+```
+
+The check compares the four original bucket and cluster gauges to the unchanged Admin snapshot. It also requires convergence 0 and the per-bucket versions and delete marker gauges. An ambiguous or changed snapshot exits with status 2.
+
+For the unknown state, create a new bucket with no scanner measurement while the previous projected snapshot is still available. Capture the same Admin-bracketed scrape once the new bucket's quota gauge is exported and old aggregate samples have expired. Pass the new bucket name as the fourth argument. Its quota gauge must be present, its usage gauges must be absent, and the cluster object and bucket totals must be absent while the current namespace is missing a measurement.
+
 ## Reports and canonical execution
 
 Each run writes `run-configuration.json`, `summary.json`, `report.md`, a result
