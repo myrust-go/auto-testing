@@ -463,6 +463,32 @@ test_s3c1104
 ''')
         self.assertEqual(s3c1104_ok.returncode, 0, s3c1104_ok.stdout + s3c1104_ok.stderr)
 
+    def test_suite_requires_a_supported_case_on_each_live_topology(self):
+        harness = r'''
+source "$1"
+shift
+need_cmd() { :; }
+env_setup() { :; }
+env_teardown() { :; }
+run_all_tests() {
+  run_test S3C-101 "Supported" mock_supported
+  run_test S3C-102 "Unsupported" mock_unsupported
+}
+mock_supported() { return "${SUPPORTED_STATUS}"; }
+mock_unsupported() { return 2; }
+main --topology single-single -y "$@"
+'''
+        for status, extra_args, expected in ((0, [], 0), (2, [], 1), (2, ['--dry-run'], 0)):
+            with self.subTest(status=status, extra_args=extra_args):
+                result = subprocess.run(
+                    ['bash', '-c', harness, 's3-gate', str(SCRIPT), *extra_args],
+                    env={**os.environ, 'SUPPORTED_STATUS': str(status)},
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                if expected:
+                    self.assertIn('ran no supported S3 test cases', result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

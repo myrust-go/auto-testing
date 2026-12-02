@@ -6,8 +6,10 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from scripts.s3_conformance_runner import (
     CATEGORY_EXCLUDED,
@@ -241,11 +243,14 @@ class S3ConformanceRunnerTests(unittest.TestCase):
                     "status": "FAIL",
                     "error": "NotImplemented",
                 },
+                {"target": "aws-sdk-java", "function": "MultipartUpload", "status": "PASS"},
+                {"target": "awscli", "function": "s3api_copy_object", "status": "PASS"},
+                {"target": "s3cmd", "function": "sync_roundtrip", "status": "PASS"},
             ]
             jsonl.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
 
             parsed = parse_mint_jsonl(jsonl)
-            self.assertEqual(len(parsed), 3)
+            self.assertEqual(len(parsed), 6)
 
             out_dir = root / "out"
             exit_code, summary = run_conformance(
@@ -256,11 +261,66 @@ class S3ConformanceRunnerTests(unittest.TestCase):
             )
             self.assertEqual(exit_code, 0)
             self.assertTrue(summary["gate_passed"])
-            self.assertEqual(summary["counts"][CATEGORY_PASS], 1)
+            self.assertEqual(summary["counts"][CATEGORY_PASS], 4)
             self.assertEqual(summary["counts"][CATEGORY_EXCLUDED], 1)
             self.assertEqual(summary["counts"][CATEGORY_KNOWN_UNSUPPORTED], 1)
             self.assertTrue((out_dir / "conformance-summary.json").is_file())
             self.assertTrue((out_dir / "conformance-report.md").is_file())
+
+    def test_empty_and_partial_input_cannot_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            junit = root / "empty.xml"
+            junit.write_text('<testsuite name="pytest" tests="0"/>', encoding="utf-8")
+            mint = root / "mint.jsonl"
+            mint.touch()
+            out = root / "out"
+            exit_code, summary = run_conformance(mode="all", profile_path=DEFAULT_PROFILE_PATH,
+                                                 junit_xml=junit, mint_jsonl=mint, output_dir=out)
+            self.assertEqual(exit_code, 1)
+            self.assertFalse(summary["gate_passed"])
+            self.assertEqual(summary["total_cases"], 0)
+            self.assertEqual(summary["suites_without_passes"], [SUITE_CEPH, SUITE_MINT])
+            self.assertEqual(set(summary["missing_baseline_cases"]), self.profile.passing_baseline_cases)
+            self.assertIn("Incomplete Conformance Evidence", (out / "conformance-report.md").read_text())
+
+            mint.write_text('{"target":"aws-sdk-go","function":"PutObject","status":"PASS"}\n')
+            exit_code, summary = run_conformance(mode=SUITE_MINT, profile_path=DEFAULT_PROFILE_PATH,
+                                                 mint_jsonl=mint, output_dir=out)
+            self.assertEqual(exit_code, 1)
+            self.assertEqual(summary["suites_without_passes"], [])
+            self.assertEqual(summary["missing_baseline_cases"],
+                             ["aws-sdk-java::MultipartUpload", "awscli::s3api_copy_object", "s3cmd::sync_roundtrip"])
+
+    def test_failed_pytest_cannot_pass_with_passing_or_stale_xml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            junit = root / "ceph-s3-tests-junit.xml"
+            case_xml = ('<testsuite tests="1"><testcase name="test_bucket_list_empty" '
+                        'classname="s3tests_boto3.functional.test_s3"/></testsuite>')
+            for return_code, writes_xml in ((5, True), (1, True), (0, False)):
+                with self.subTest(return_code=return_code, writes_xml=writes_xml):
+                    junit.write_text(case_xml, encoding="utf-8")
+
+                    def run(cmd, **_):
+                        if writes_xml:
+                            junit.write_text(case_xml, encoding="utf-8")
+                        return subprocess.CompletedProcess(cmd, return_code, stdout="", stderr="")
+
+                    with patch("scripts.s3_conformance_runner.subprocess.run", side_effect=run):
+                        exit_code, summary = run_conformance(mode=SUITE_CEPH, profile_path=DEFAULT_PROFILE_PATH,
+                                                             s3_tests_dir=root, output_dir=root)
+                    self.assertEqual(exit_code, 1)
+                    self.assertTrue(summary["execution_errors"])
+                    self.assertEqual(summary["counts"][CATEGORY_PASS], 0)
+
+    def test_plan_writes_no_passing_verdict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            exit_code, summary = run_conformance(mode="plan", profile_path=DEFAULT_PROFILE_PATH, output_dir=out)
+            self.assertEqual(exit_code, 0)
+            self.assertIsNone(summary["gate_passed"])
+            self.assertIn("NOT RUN", (out / "conformance-report.md").read_text())
 
     def test_secret_redaction_and_temporary_conf_permissions(self) -> None:
         ak = "AKIAIOSFODNN7EXAMPLE"
@@ -338,12 +398,17 @@ class S3ConformanceRunnerTests(unittest.TestCase):
                 t_dir = mint_dir / "run" / "core" / target
                 t_dir.mkdir(parents=True, exist_ok=True)
                 run_sh = t_dir / "run.sh"
+                function = {
+                    "aws-sdk-java": "MultipartUpload",
+                    "awscli": "s3api_copy_object",
+                    "s3cmd": "sync_roundtrip",
+                }.get(target, "PutObject")
                 run_sh.write_text(
                     "#!/usr/bin/env bash\n"
                     "set -euo pipefail\n"
                     f"echo '{target}' >> '{invoked_marker}'\n"
                     "cat > \"${MINT_LOG_DIR}/log.json\" <<'JSON'\n"
-                    f'{{"name":"{target}:PutObject","function":"PutObject","status":"PASS","duration":5}}\n'
+                    f'{{"name":"{target}:{function}","function":"{function}","status":"PASS","duration":5}}\n'
                     "JSON\n",
                     encoding="utf-8",
                 )
@@ -368,6 +433,15 @@ class S3ConformanceRunnerTests(unittest.TestCase):
                 summary["counts"][CATEGORY_EXCLUDED],
                 len(self.profile.mint_excluded_targets),
             )
+
+            runner = mint_dir / "run" / "core" / self.profile.mint_allowed_targets[-1] / "run.sh"
+            for script, failure in (('exit 2\n', 'exited 2'), ('exit 0\n', 'produced no test results')):
+                with self.subTest(failure=failure):
+                    runner.write_text(script, encoding="utf-8")
+                    exit_code, summary = run_conformance(mode=SUITE_MINT, profile_path=DEFAULT_PROFILE_PATH,
+                                                         mint_dir=mint_dir, output_dir=out_dir)
+                    self.assertEqual(exit_code, 1)
+                    self.assertIn(failure, summary["execution_errors"][0])
 
 
 if __name__ == "__main__":

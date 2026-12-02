@@ -3790,6 +3790,10 @@ main() {
       FAIL=$((FAIL+1))
       FAILED_TESTS+=("no tests matched ${SELECTED_CASES}")
       printf '\033[1;31m[FAIL]\033[0m no tests matched %s\n' "${SELECTED_CASES}"
+    elif [ "${DRY_RUN}" -eq 0 ] && [ "$((PASS + FAIL))" -eq 0 ]; then
+      FAIL=$((FAIL+1))
+      FAILED_TESTS+=("${topo} ran no supported S3 test cases")
+      printf '\033[1;31m[FAIL]\033[0m %s ran no supported S3 test cases\n' "${topo}"
     fi
     results_summary
     record_topology_result "${topo}"

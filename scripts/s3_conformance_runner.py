@@ -380,16 +380,14 @@ def _match_known_unsupported(case: RawCaseResult, profile: LoadedProfile) -> str
     return None
 
 
-def _is_in_passing_baseline(case: RawCaseResult, profile: LoadedProfile) -> bool:
-    if not profile.zero_regression_policy:
-        return False
+def _baseline_ids(case: RawCaseResult | ClassifiedCaseResult) -> set[str]:
     candidates = {
         case.case_id,
         f"{case.suite}::{case.case_id}",
     }
     if case.target and not case.case_id.startswith(f"{case.target}::"):
         candidates.add(f"{case.target}::{case.case_id}")
-    return bool(candidates & profile.passing_baseline_cases)
+    return candidates
 
 
 def classify_case(
@@ -401,6 +399,19 @@ def classify_case(
     clean_msg = redact_secrets(case.message, secrets)
 
     vendor_reason = _match_vendor_exclusion(case, profile)
+    in_baseline = profile.zero_regression_policy and bool(_baseline_ids(case) & profile.passing_baseline_cases)
+    if in_baseline and (case.raw_status != "pass" or vendor_reason is not None):
+        return ClassifiedCaseResult(
+            suite=case.suite,
+            case_id=case.case_id,
+            category=CATEGORY_REGRESSION,
+            raw_status=case.raw_status,
+            target=case.target,
+            duration_ms=case.duration_ms,
+            reason="Case is locked in passing baseline (zero regressions permitted)",
+            message=clean_msg,
+        )
+
     if vendor_reason is not None:
         return ClassifiedCaseResult(
             suite=case.suite,
@@ -410,19 +421,6 @@ def classify_case(
             target=case.target,
             duration_ms=case.duration_ms,
             reason=vendor_reason,
-            message=clean_msg,
-        )
-
-    in_baseline = _is_in_passing_baseline(case, profile)
-    if in_baseline and case.raw_status != "pass":
-        return ClassifiedCaseResult(
-            suite=case.suite,
-            case_id=case.case_id,
-            category=CATEGORY_REGRESSION,
-            raw_status=case.raw_status,
-            target=case.target,
-            duration_ms=case.duration_ms,
-            reason="Case is locked in passing baseline (zero regressions permitted)",
             message=clean_msg,
         )
 
@@ -643,6 +641,7 @@ def execute_ceph_s3_tests(
         raise ConformanceConfigError(f"--s3-tests-dir does not exist: {s3_tests_dir}")
 
     junit_out = output_dir / "ceph-s3-tests-junit.xml"
+    junit_out.unlink(missing_ok=True)
     pytest_bin = shutil.which("pytest")
     cmd_prefix = [pytest_bin] if pytest_bin else [sys.executable, "-m", "pytest"]
 
@@ -697,7 +696,17 @@ def execute_ceph_s3_tests(
         raise ConformanceConfigError(
             "pytest did not produce JUnit XML output; inspect ceph-s3-tests-execution.log"
         )
-    return parse_junit_xml(junit_out, secrets=secrets)
+    results = parse_junit_xml(junit_out, secrets=secrets)
+    # pytest's exit 1 means test failures. Every other nonzero status is a
+    # runner error, and exit 1 still requires corroborating JUnit evidence.
+    if completed.returncode != 0 and not (
+        completed.returncode == 1 and any(case.raw_status in {"fail", "error"} for case in results)
+    ):
+        raise ConformanceConfigError(
+            f"pytest exited {completed.returncode} without matching test failures; "
+            "inspect ceph-s3-tests-execution.log"
+        )
+    return results
 
 
 def execute_minio_mint(
@@ -727,6 +736,7 @@ def execute_minio_mint(
         target_log_dir = mint_log_dir / target
         target_log_dir.mkdir(parents=True, exist_ok=True)
         log_file = target_log_dir / "log.json"
+        log_file.unlink(missing_ok=True)
 
         if target_script.is_file():
             cmd = ["bash", str(target_script)]
@@ -758,26 +768,17 @@ def execute_minio_mint(
             text=True,
             check=False,
         )
+        if completed.returncode != 0:
+            detail = redact_secrets(completed.stderr.strip()[:400], secrets)
+            raise ConformanceConfigError(f"Mint target {target!r} exited {completed.returncode}: {detail}")
         if log_file.is_file():
-            for line in log_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                if line.strip():
-                    collected_lines.append(redact_secrets(line, secrets))
+            target_lines = [line for line in log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                            if line.strip()]
         else:
-            for line in completed.stdout.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("{") and stripped.endswith("}"):
-                    collected_lines.append(redact_secrets(stripped, secrets))
-            if completed.returncode != 0 and not collected_lines:
-                fallback = json.dumps(
-                    {
-                        "name": f"{target}:runner",
-                        "target": target,
-                        "function": "run.sh",
-                        "status": "FAIL",
-                        "error": redact_secrets(completed.stderr.strip()[:400], secrets),
-                    }
-                )
-                collected_lines.append(fallback)
+            target_lines = [line for line in completed.stdout.splitlines() if line.strip().startswith("{")]
+        if not target_lines:
+            raise ConformanceConfigError(f"Mint target {target!r} produced no test results")
+        collected_lines.extend(redact_secrets(line, secrets) for line in target_lines)
 
     combined_jsonl.write_text("\n".join(collected_lines) + ("\n" if collected_lines else ""), encoding="utf-8")
     return parse_mint_jsonl(combined_jsonl, secrets=secrets)
@@ -849,6 +850,7 @@ def summarize_results(
     region: str,
     tls_ca_bundle: Path | None,
     classified: Sequence[ClassifiedCaseResult],
+    execution_errors: Sequence[str] = (),
     secrets: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Build structured JSON summary and enforce exit gate semantics."""
@@ -856,15 +858,33 @@ def summarize_results(
     for item in classified:
         counts[item.category] = counts.get(item.category, 0) + 1
 
-    gate_passed = (counts[CATEGORY_FAIL] == 0) and (counts[CATEGORY_REGRESSION] == 0)
+    suites = (SUITE_CEPH, SUITE_MINT) if mode == "all" else () if mode == "plan" else (mode,)
+    passed_cases = [item for item in classified if item.category == CATEGORY_PASS]
+    suites_without_passes = [suite for suite in suites if not any(item.suite == suite for item in passed_cases)]
+    seen_ids = set().union(*(_baseline_ids(item) for item in classified if item.category != CATEGORY_EXCLUDED))
+    mint_targets = set(profile.mint_allowed_targets) | set(profile.mint_excluded_targets)
+    missing_baseline = []
+    if profile.zero_regression_policy:
+        for baseline_id in sorted(profile.passing_baseline_cases - seen_ids):
+            prefix = baseline_id.split("::", 1)[0]
+            suite = SUITE_MINT if prefix == SUITE_MINT or prefix in mint_targets else SUITE_CEPH
+            if suite in suites:
+                missing_baseline.append(baseline_id)
+    gate_passed = None
+    if mode != "plan":
+        gate_passed = not (counts[CATEGORY_FAIL] or counts[CATEGORY_REGRESSION]
+                           or suites_without_passes or missing_baseline or execution_errors)
     summary = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "mode": mode,
         "profile_id": profile.profile_id,
         "gate_passed": gate_passed,
-        "exit_code": 0 if gate_passed else 1,
+        "exit_code": 1 if gate_passed is False else 0,
         "counts": counts,
         "total_cases": len(classified),
+        "execution_errors": list(execution_errors),
+        "suites_without_passes": suites_without_passes,
+        "missing_baseline_cases": missing_baseline,
         "plan": build_execution_plan(
             profile=profile,
             endpoint=endpoint,
@@ -879,7 +899,7 @@ def summarize_results(
 def render_markdown_report(summary: dict[str, Any]) -> str:
     """Render human-readable Markdown conformance report from a redacted summary dictionary."""
     counts = summary["counts"]
-    status_label = "PASS" if summary["gate_passed"] else "FAIL"
+    status_label = "NOT RUN" if summary["mode"] == "plan" else "PASS" if summary["gate_passed"] else "FAIL"
     lines = [
         "# RustFS S3 Conformance Report",
         "",
@@ -907,6 +927,16 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         f"- **Excluded proprietary `mint` targets**: {', '.join(f'`{t}`' for t in summary['plan'][SUITE_MINT]['excluded_targets'])}",
         "",
     ]
+
+    if summary["execution_errors"] or summary["suites_without_passes"] or summary["missing_baseline_cases"]:
+        lines.extend(["## Incomplete Conformance Evidence", ""])
+        for error in summary["execution_errors"]:
+            lines.append(f"- {error}")
+        for suite in summary["suites_without_passes"]:
+            lines.append(f"- No passing cases from `{suite}`.")
+        for case_id in summary["missing_baseline_cases"]:
+            lines.append(f"- Missing baseline case `{case_id}`.")
+        lines.append("")
 
     cases = summary.get("cases") or []
     if cases:
@@ -968,21 +998,26 @@ def run_conformance(
     (resolved_output / "s3tests.redacted.conf").write_text(redacted_conf, encoding="utf-8")
 
     classified: list[ClassifiedCaseResult] = []
+    execution_errors: list[str] = []
     if mode in ("all", SUITE_CEPH):
         if junit_xml is not None:
             raw_ceph = parse_junit_xml(junit_xml, secrets=secrets)
         elif s3_tests_dir is not None:
-            raw_ceph = execute_ceph_s3_tests(
-                s3_tests_dir=s3_tests_dir,
-                profile=profile,
-                endpoint=endpoint,
-                access_key=access_key,
-                secret_key=secret_key,
-                region=region,
-                tls_ca_bundle=tls_ca_bundle,
-                output_dir=resolved_output,
-                secrets=secrets,
-            )
+            try:
+                raw_ceph = execute_ceph_s3_tests(
+                    s3_tests_dir=s3_tests_dir,
+                    profile=profile,
+                    endpoint=endpoint,
+                    access_key=access_key,
+                    secret_key=secret_key,
+                    region=region,
+                    tls_ca_bundle=tls_ca_bundle,
+                    output_dir=resolved_output,
+                    secrets=secrets,
+                )
+            except (ConformanceConfigError, OSError) as exc:
+                execution_errors.append(f"{SUITE_CEPH}: {exc}")
+                raw_ceph = []
         else:
             raise ConformanceConfigError(
                 f"--mode {mode} requires --s3-tests-dir (or --junit-xml for offline JUnit evaluation)"
@@ -993,16 +1028,20 @@ def run_conformance(
         if mint_jsonl is not None:
             raw_mint = parse_mint_jsonl(mint_jsonl, secrets=secrets)
         elif mint_dir is not None:
-            raw_mint = execute_minio_mint(
-                mint_dir=mint_dir,
-                profile=profile,
-                endpoint=endpoint,
-                access_key=access_key,
-                secret_key=secret_key,
-                tls_ca_bundle=tls_ca_bundle,
-                output_dir=resolved_output,
-                secrets=secrets,
-            )
+            try:
+                raw_mint = execute_minio_mint(
+                    mint_dir=mint_dir,
+                    profile=profile,
+                    endpoint=endpoint,
+                    access_key=access_key,
+                    secret_key=secret_key,
+                    tls_ca_bundle=tls_ca_bundle,
+                    output_dir=resolved_output,
+                    secrets=secrets,
+                )
+            except (ConformanceConfigError, OSError) as exc:
+                execution_errors.append(f"{SUITE_MINT}: {exc}")
+                raw_mint = []
             classified.extend(build_synthetic_excluded_mint_targets(profile))
         else:
             raise ConformanceConfigError(
@@ -1017,6 +1056,7 @@ def run_conformance(
         region=region,
         tls_ca_bundle=tls_ca_bundle,
         classified=classified,
+        execution_errors=execution_errors,
         secrets=secrets,
     )
     summary_path = resolved_output / "conformance-summary.json"
@@ -1138,6 +1178,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "mode": summary["mode"],
                     "gate_passed": summary["gate_passed"],
                     "counts": summary["counts"],
+                    "execution_errors": summary["execution_errors"],
+                    "suites_without_passes": summary["suites_without_passes"],
+                    "missing_baseline_cases": summary["missing_baseline_cases"],
                 },
                 sort_keys=True,
             )
