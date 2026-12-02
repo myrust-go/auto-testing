@@ -53,7 +53,9 @@ while True:
 import json, os, pathlib, sys
 root = pathlib.Path(os.environ['MQTT_FIXTURE'])
 args = sys.argv[1:]
-(root / 'probe').write_text(json.dumps([args[args.index('-t') + 1], args[args.index('-m') + 1]]))
+pending = root / 'probe-writing'
+pending.write_text(json.dumps([args[args.index('-t') + 1], args[args.index('-m') + 1]]))
+pending.replace(root / 'probe')
 """)
         self.command("docker", f"""
 import json, os, pathlib, sys
