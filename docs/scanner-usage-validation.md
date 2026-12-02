@@ -225,7 +225,7 @@ No test in this suite promises ten-minute convergence for arbitrary data size.
 
 ### USAGE-18 OTLP projection regression
 
-Run the candidate on a disposable single-node Docker volume, with one OpenTelemetry Collector receiving OTLP/HTTP and exporting Prometheus samples. Seed a quiet bucket and a versioning-suspended bucket with keys across several prefixes. Keep writing and deleting keys in the suspended bucket until `GET /rustfs/admin/v3/datausageinfo` returns a projected snapshot with measurements for both buckets, at least one pending bucket, and convergence false. Collect two copies of that response around a scrape of the Collector. Use a fresh Collector or let old samples expire before capturing the scrape.
+Run the candidate on a disposable single-node Docker volume, with one OpenTelemetry Collector receiving OTLP/HTTP and exporting Prometheus samples. Seed a quiet bucket and a versioning-suspended bucket with keys across several prefixes. Keep writing and deleting keys in the suspended bucket until `GET /rustfs/admin/v3/datausageinfo` returns a projected snapshot with measurements for both buckets, at least one pending bucket, and convergence false. Stop the workload once the scanner has published a complete bucket observation. Restart RustFS on the same volume with a startup delay such as `RUSTFS_SCANNER_START_DELAY_SECS=90` to clear request-path memory accounting and keep the published view stable. Collect two copies of the Admin response around a fresh Collector scrape before the next scan replaces the projection.
 
 ```bash
 ./rustfs-scanner-usage-test.sh --verify-otlp-projection admin-before.json collector.prom admin-after.json
