@@ -51,6 +51,21 @@ pub struct RawS3Response {
     pub latency_us: u64,
 }
 
+/// Retain the chosen target when an attempt fails before a response is available.
+#[derive(Debug)]
+pub(crate) struct AttemptTarget {
+    pub operation: &'static str,
+    pub endpoint: String,
+}
+
+impl std::fmt::Display for AttemptTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} against {}", self.operation, self.endpoint)
+    }
+}
+
+impl std::error::Error for AttemptTarget {}
+
 #[derive(Clone)]
 pub struct ZeroRetryS3Client {
     inner: Client<HttpConnector, Full<Bytes>>,
@@ -83,6 +98,7 @@ impl ZeroRetryS3Client {
         connector.set_connect_timeout(Some(Duration::from_secs(5)));
 
         let mut builder = Client::builder(TokioExecutor::new());
+        builder.retry_canceled_requests(false);
         builder.pool_idle_timeout(Duration::from_secs(60));
         builder.pool_max_idle_per_host(2048);
         if protocol == HttpProtocolMode::Http2 {
@@ -163,33 +179,41 @@ impl ZeroRetryS3Client {
             .body(Full::new(body))
             .context("failed to build hyper request")?;
 
-        let started = Instant::now();
-        let resp = tokio::time::timeout(self.request_timeout, self.inner.request(req))
-            .await
-            .with_context(|| {
-                format!(
-                    "{operation} timed out on client after {:?}",
-                    self.request_timeout
-                )
-            })?
-            .with_context(|| format!("{operation} transport error against {}", ep.base_url))?;
+        async {
+            let started = Instant::now();
+            let deadline = tokio::time::Instant::now() + self.request_timeout;
+            let resp = tokio::time::timeout_at(deadline, self.inner.request(req))
+                .await
+                .with_context(|| {
+                    format!(
+                        "{operation} timed out on client after {:?}",
+                        self.request_timeout
+                    )
+                })?
+                .with_context(|| format!("{operation} transport error against {}", ep.base_url))?;
 
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let collected = tokio::time::timeout(self.request_timeout, resp.into_body().collect())
-            .await
-            .with_context(|| format!("{operation} response body timed out"))?
-            .with_context(|| format!("{operation} response body read failed"))?
-            .to_bytes();
-        let latency_us = started.elapsed().as_micros() as u64;
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let collected = tokio::time::timeout_at(deadline, resp.into_body().collect())
+                .await
+                .with_context(|| format!("{operation} response body timed out"))?
+                .with_context(|| format!("{operation} response body read failed"))?
+                .to_bytes();
+            let latency_us = started.elapsed().as_micros() as u64;
 
-        Ok(RawS3Response {
+            Ok::<_, anyhow::Error>(RawS3Response {
+                operation,
+                endpoint: ep.base_url.clone(),
+                status,
+                headers,
+                body: collected,
+                latency_us,
+            })
+        }
+        .await
+        .with_context(|| AttemptTarget {
             operation,
             endpoint: ep.base_url.clone(),
-            status,
-            headers,
-            body: collected,
-            latency_us,
         })
     }
 

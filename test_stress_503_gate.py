@@ -188,6 +188,49 @@ Report: PUT. Concurrency: 64. Ran 10s.
             self.assertIn("45 (4.50%)", rendered)
             self.assertIn("0 (0.00%)", rendered)
 
+            command = [str(stress_bin), "compare", "--baseline", str(b_file), "--candidate", str(c_file),
+                       "--min-overload-goodput-ratio", "0.90", "--max-overload-p99-ratio", "1.20"]
+            # Historical reports still render above, but cannot substantiate a strict comparison.
+            legacy = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(legacy.returncode, 0)
+            self.assertIn("ceiling", legacy.stderr)
+            base["safe_concurrency_ceiling"] = 32
+            base["comparison_workload"] = {
+                "scenarios": [{"kind": "multipart-blitz", "concurrency_steps": [64], "step_duration_secs": 5}],
+                "protocol": "http1", "request_timeout_secs": 35, "unsigned_payload": True, "sdk_retry_shadow": False,
+            }
+            step = base["scenarios"][0]["steps"][0]
+            step["first_attempts"] = {
+                "operations": {"PutObject": {"success": 955, "expected_not_found": 0, "transport": 0,
+                                             "unexpected_response": 0, "service_unavailable": {"admission": 45}}},
+                "restart_target": {}, "missing_subcause_headers": 0,
+                "post_ready_probes": 0, "post_ready_successes": 0, "post_ready_unexpected": 0,
+                "cluster_only_probes": 0, "recovery_verified": None,
+            }
+            b_file.write_text(json.dumps(base), encoding="utf-8")
+            c_file.write_text(json.dumps(base), encoding="utf-8")
+            same = subprocess.run(command, capture_output=True, text=True, check=True)
+            self.assertIn("PASS (minimum successful", same.stdout)
+            for duration, p99 in [(10.0, 30.0), (5.0, 45.0)]:
+                with self.subTest(duration=duration, p99=p99):
+                    step["duration_secs"] = duration
+                    step["ok_latency"]["p99_ms"] = p99
+                    c_file.write_text(json.dumps(base), encoding="utf-8")
+                    slower = subprocess.run(command, capture_output=True, text=True)
+                    self.assertEqual(slower.returncode, 2, slower.stderr)
+                    self.assertIn("multipart-blitz c=64", slower.stdout)
+            step["concurrency"] = 96
+            c_file.write_text(json.dumps(base), encoding="utf-8")
+            missing = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("overload steps differ", missing.stderr)
+            step["concurrency"] = 64
+            base["comparison_workload"]["scenarios"][0]["large_object_bytes"] = 8192
+            c_file.write_text(json.dumps(base), encoding="utf-8")
+            mismatched = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(mismatched.returncode, 0)
+            self.assertIn("effective workload", mismatched.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

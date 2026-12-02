@@ -129,4 +129,10 @@ pub struct CompareArgs {
     /// Optional path to write Markdown comparison output
     #[arg(long)]
     pub output: Option<PathBuf>,
+    /// Minimum candidate/baseline successful requests per second for every overload step.
+    #[arg(long, requires = "max_overload_p99_ratio")]
+    pub min_overload_goodput_ratio: Option<f64>,
+    /// Maximum candidate/baseline successful-request P99 for the same overload steps.
+    #[arg(long, requires = "min_overload_goodput_ratio")]
+    pub max_overload_p99_ratio: Option<f64>,
 }

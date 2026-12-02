@@ -98,7 +98,7 @@ pub struct StressProfileConfig {
     pub scenarios: Vec<ScenarioConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioConfig {
     pub kind: ScenarioKind,
     #[serde(default = "default_true")]
@@ -148,11 +148,15 @@ pub struct GatePolicy {
     /// Concurrency threshold up to which unexpected non-contention 503 rate must not exceed `max_safe_step_503_rate`.
     #[serde(default = "default_safe_concurrency_ceiling")]
     pub safe_concurrency_ceiling: usize,
-    /// Maximum tolerated 503 ratio (0.0 = strict zero tolerance) at or below `safe_concurrency_ceiling`
-    /// for non-intentional-overload scenarios (`small-put-storm`, `mixed-release-gate`, `readiness-recovery`).
+    /// Maximum first-attempt failure ratio in a safe step. Scenario overrides permit
+    /// extra 503s but leave this limit in force for transport and unexpected responses.
     #[serde(default)]
     pub max_safe_step_503_rate: f64,
-    /// Maximum tolerated HTTP 500 InternalError count across all scenarios (always 0 by default).
+    /// Required first attempts per step, excluding traffic sent directly to a restarting peer.
+    #[serde(default = "default_min_step_attempts")]
+    pub min_step_attempts: u64,
+
+    /// Maximum tolerated HTTP 5xx responses other than 503 across all steps (zero by default).
     #[serde(default)]
     pub max_http_500_count: u64,
     /// Maximum tolerated false-readiness 503 count (where `/minio/health/cluster` returned 200 immediately beforehand).
@@ -164,6 +168,10 @@ pub struct GatePolicy {
     /// Optional per-scenario overrides for max 503 rate at safe concurrency.
     #[serde(default)]
     pub scenario_max_503_rate: BTreeMap<String, f64>,
+}
+
+fn default_min_step_attempts() -> u64 {
+    1
 }
 
 fn default_safe_concurrency_ceiling() -> usize {
@@ -178,6 +186,7 @@ impl Default for GatePolicy {
         Self {
             safe_concurrency_ceiling: 128,
             max_safe_step_503_rate: 0.0,
+            min_step_attempts: 1,
             max_http_500_count: 0,
             max_false_readiness_503_count: 0,
             require_subcause_header: false,
@@ -197,6 +206,7 @@ impl StressProfileConfig {
             gate_policy: GatePolicy {
                 safe_concurrency_ceiling: 64,
                 max_safe_step_503_rate: 0.05,
+                min_step_attempts: 1,
                 max_http_500_count: 0,
                 max_false_readiness_503_count: 0,
                 require_subcause_header: false,
@@ -268,6 +278,7 @@ impl StressProfileConfig {
             gate_policy: GatePolicy {
                 safe_concurrency_ceiling: 128,
                 max_safe_step_503_rate: 0.002,
+                min_step_attempts: 100,
                 max_http_500_count: 0,
                 max_false_readiness_503_count: 0,
                 require_subcause_header: false,

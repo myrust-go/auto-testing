@@ -1057,6 +1057,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "fastrand",
  "flate2",
  "hmac",
  "http",

@@ -1,3 +1,5 @@
+mod overload_compare;
+
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use rustfs_stress::cli::{Cli, Commands, RunArgs};
@@ -38,7 +40,24 @@ async fn try_main() -> Result<ExitCode> {
             })?;
             let base: StressRunReport = serde_json::from_str(&base_raw)?;
             let cand: StressRunReport = serde_json::from_str(&cand_raw)?;
-            let md = render_ab_comparison(&base, &cand);
+            let mut md = render_ab_comparison(&base, &cand);
+            let mut exit = ExitCode::SUCCESS;
+            if let (Some(min_goodput), Some(max_p99)) =
+                (args.min_overload_goodput_ratio, args.max_overload_p99_ratio)
+            {
+                use std::fmt::Write as _;
+                let failures = overload_compare::violations(&base, &cand, min_goodput, max_p99)?;
+                let verdict = if failures.is_empty() { "PASS" } else { "FAIL" };
+                writeln!(md, "\n## Overload comparison gate\n")?;
+                writeln!(
+                    md,
+                    "{verdict} (minimum successful 2xx/s ratio {min_goodput}, maximum successful-request P99 ratio {max_p99})"
+                )?;
+                for failure in failures {
+                    writeln!(md, "- {failure}")?;
+                    exit = ExitCode::from(2);
+                }
+            }
             if let Some(out) = args.output {
                 if let Some(parent) = out.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -51,7 +70,7 @@ async fn try_main() -> Result<ExitCode> {
             } else {
                 println!("{md}");
             }
-            Ok(ExitCode::SUCCESS)
+            Ok(exit)
         }
     }
 }
@@ -201,7 +220,7 @@ async fn execute_suite(args: RunArgs, enforce_gate_exit: bool) -> Result<ExitCod
         ClusterMode::External => "external".to_string(),
     };
 
-    let report = build_run_report(
+    let mut report = build_run_report(
         &profile.profile_name,
         &cluster_mode_label,
         endpoints,
@@ -211,6 +230,17 @@ async fn execute_suite(args: RunArgs, enforce_gate_exit: bool) -> Result<ExitCod
         &all_503_events,
         &admin_snapshots,
     );
+    report.comparison_workload = Some(rustfs_stress::report::ComparisonWorkload {
+        scenarios: profile
+            .scenarios
+            .into_iter()
+            .filter(|s| s.enabled)
+            .collect(),
+        protocol: args.protocol,
+        request_timeout_secs: args.request_timeout_secs,
+        unsigned_payload: args.unsigned_payload,
+        sdk_retry_shadow: args.sdk_retry_shadow,
+    });
 
     write_artifacts(&args.out_dir, &report, &all_503_events, &admin_snapshots)?;
     eprintln!(

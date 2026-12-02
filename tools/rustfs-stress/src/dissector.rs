@@ -361,17 +361,34 @@ pub fn dissect_response(
     None
 }
 
-/// Compact microsecond reservoir/sorted latency tracker for accurate percentiles without external deps.
+const LATENCY_SAMPLE_LIMIT: usize = 250_000;
+
+/// Percentiles are exact up to the limit, then estimated from a uniform sample
+/// of the whole step. Count, mean, maximum and cliff buckets use every observation.
 #[derive(Debug, Clone, Default)]
 pub struct LatencyTracker {
     samples_us: Vec<u64>,
+    rng: fastrand::Rng,
+    count: u64,
+    sum_us: u128,
+    max_us: u64,
     cliff_counts: BTreeMap<String, u64>,
 }
 
 impl LatencyTracker {
     pub fn record(&mut self, latency_us: u64) {
-        if self.samples_us.len() < 250_000 {
+        self.count += 1;
+        self.sum_us += u128::from(latency_us);
+        self.max_us = self.max_us.max(latency_us);
+        if self.samples_us.len() < LATENCY_SAMPLE_LIMIT {
             self.samples_us.push(latency_us);
+        } else {
+            // Reservoir sampling (Algorithm R): observation n replaces a
+            // uniformly chosen slot with probability LATENCY_SAMPLE_LIMIT / n.
+            let slot = self.rng.u64(..self.count);
+            if slot < LATENCY_SAMPLE_LIMIT as u64 {
+                self.samples_us[slot as usize] = latency_us;
+            }
         }
         let bucket = LatencyCliffBucket::from_micros(latency_us);
         *self
@@ -390,15 +407,14 @@ impl LatencyTracker {
             let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
             sorted[idx.min(sorted.len() - 1)] as f64 / 1_000.0
         };
-        let sum_us: u128 = sorted.iter().copied().map(u128::from).sum();
         LatencySummary {
-            count: sorted.len() as u64,
-            avg_ms: (sum_us as f64 / sorted.len() as f64) / 1_000.0,
+            count: self.count,
+            avg_ms: (self.sum_us as f64 / self.count as f64) / 1_000.0,
             p50_ms: pct(0.50),
             p95_ms: pct(0.95),
             p99_ms: pct(0.99),
             p999_ms: pct(0.999),
-            max_ms: *sorted.last().unwrap_or(&0) as f64 / 1_000.0,
+            max_ms: self.max_us as f64 / 1_000.0,
             cliff_buckets: self.cliff_counts.clone(),
         }
     }
@@ -420,6 +436,34 @@ pub struct LatencySummary {
 mod tests {
     use super::*;
     use http::HeaderValue;
+
+    #[test]
+    fn latency_percentiles_cover_slow_requests_after_the_reservoir_fills() {
+        let mut tracker = LatencyTracker {
+            rng: fastrand::Rng::with_seed(3),
+            ..Default::default()
+        };
+        for _ in 0..LATENCY_SAMPLE_LIMIT {
+            tracker.record(1_000);
+        }
+        let before = tracker.summary();
+        assert_eq!(before.count, LATENCY_SAMPLE_LIMIT as u64);
+        assert_eq!(before.p99_ms, 1.0);
+
+        for _ in 0..LATENCY_SAMPLE_LIMIT {
+            tracker.record(100_000);
+        }
+        tracker.record(500_000);
+        let after = tracker.summary();
+        let count = (2 * LATENCY_SAMPLE_LIMIT + 1) as u64;
+        assert_eq!(tracker.samples_us.len(), LATENCY_SAMPLE_LIMIT);
+        assert_eq!(after.count, count);
+        assert_eq!(after.cliff_buckets.values().sum::<u64>(), count);
+        assert_eq!(after.p99_ms, 100.0);
+        assert_eq!(after.max_ms, 500.0);
+        let expected_mean_ms = (101.0 * LATENCY_SAMPLE_LIMIT as f64 + 500.0) / count as f64;
+        assert!((after.avg_ms - expected_mean_ms).abs() < 1e-12);
+    }
 
     #[test]
     fn dissects_namespace_lock_timeout_503_and_5s_cliff() {

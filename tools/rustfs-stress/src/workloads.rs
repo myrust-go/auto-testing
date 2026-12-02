@@ -1,7 +1,9 @@
-use crate::client::{RawS3Response, ZeroRetryS3Client};
+use crate::client::{AttemptTarget, RawS3Response, ZeroRetryS3Client};
 use crate::cluster::SpawnedLocalCluster;
 use crate::config::{ScenarioConfig, ScenarioKind};
-use crate::dissector::{Dissected503Event, LatencySummary, LatencyTracker, dissect_response};
+use crate::dissector::{
+    Dissected503Event, LatencySummary, LatencyTracker, dissect_response, parse_s3_xml_errors,
+};
 use crate::signer::PrehashedPayload;
 use crate::telemetry::{AdminDiagnosticsCorrelator, OtlpMetricsStore};
 use anyhow::Result;
@@ -12,12 +14,53 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// One outcome per measured S3 request, before any optional shadow retry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OperationAttempts {
+    pub success: u64,
+    pub expected_not_found: u64,
+    pub transport: u64,
+    pub unexpected_response: u64,
+    pub service_unavailable: BTreeMap<String, u64>,
+}
+
+impl OperationAttempts {
+    pub fn unavailable(&self) -> u64 {
+        self.service_unavailable.values().sum()
+    }
+    pub fn total(&self) -> u64 {
+        self.success
+            + self.expected_not_found
+            + self.transport
+            + self.unexpected_response
+            + self.unavailable()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FirstAttempts {
+    /// Normal traffic, including writes pinned to a recovered node after its health probe passed.
+    pub operations: BTreeMap<String, OperationAttempts>,
+    /// Unpinned workload requests routed directly to the deliberately restarted node.
+    pub restart_target: BTreeMap<String, OperationAttempts>,
+    pub missing_subcause_headers: u64,
+    pub post_ready_probes: u64,
+    pub post_ready_successes: u64,
+    pub post_ready_unexpected: u64,
+    pub cluster_only_probes: u64,
+    pub recovery_verified: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Default))]
 pub struct StepMetrics {
     pub concurrency: usize,
     pub duration_secs: f64,
     pub total_requests: u64,
     pub qps: f64,
+    /// Absent in reports produced before first-attempt accounting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_attempts: Option<FirstAttempts>,
     pub ok_2xx_count: u64,
     pub http_4xx_count: u64,
     pub http_500_count: u64,
@@ -39,6 +82,7 @@ pub struct StepMetrics {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Default))]
 pub struct ScenarioRunResult {
     pub scenario: String,
     pub description: String,
@@ -48,6 +92,64 @@ pub struct ScenarioRunResult {
     pub total_503: u64,
     pub total_500: u64,
     pub steps: Vec<StepMetrics>,
+}
+
+enum Outcome<'a> {
+    Success,
+    ExpectedNotFound,
+    Transport,
+    UnexpectedResponse,
+    Unavailable(&'a str),
+}
+
+impl FirstAttempts {
+    fn record(
+        &mut self,
+        operation: &str,
+        outcome: Outcome<'_>,
+        direct_restart: bool,
+        after_ready: bool,
+    ) {
+        let lane = if direct_restart {
+            &mut self.restart_target
+        } else {
+            &mut self.operations
+        };
+        let op = lane.entry(operation.to_owned()).or_default();
+        if after_ready {
+            self.post_ready_probes += 1;
+            self.post_ready_successes += u64::from(matches!(outcome, Outcome::Success));
+            self.post_ready_unexpected += u64::from(matches!(
+                outcome,
+                Outcome::Transport | Outcome::UnexpectedResponse
+            ));
+        }
+        match outcome {
+            Outcome::Success => op.success += 1,
+            Outcome::ExpectedNotFound => op.expected_not_found += 1,
+            Outcome::Transport => op.transport += 1,
+            Outcome::UnexpectedResponse => op.unexpected_response += 1,
+            Outcome::Unavailable(cause) => {
+                *op.service_unavailable.entry(cause.to_owned()).or_default() += 1
+            }
+        }
+    }
+}
+
+fn expected_hot_key_miss(scenario: &str, response: &RawS3Response) -> bool {
+    if scenario != "hot-key-contention" || response.status != http::StatusCode::NOT_FOUND {
+        return false;
+    }
+    match response.operation {
+        "HeadObject" => response.body.is_empty(),
+        "GetObject" => parse_s3_xml_errors(&response.body).iter().any(|error| {
+            matches!(
+                error.code.as_str(),
+                "NoSuchKey" | "NoSuchVersion" | "NotFound"
+            )
+        }),
+        _ => false,
+    }
 }
 
 struct SharedStepCollector {
@@ -71,10 +173,17 @@ struct SharedStepCollector {
     endpoint_503_skew: Mutex<BTreeMap<String, u64>>,
     sampled_503_events: Mutex<Vec<Dissected503Event>>,
     correlator: AdminDiagnosticsCorrelator,
+    restart_target: Option<String>,
+    attempts: Mutex<FirstAttempts>,
 }
 
 impl SharedStepCollector {
-    fn new(scenario: &str, concurrency: usize, correlator: AdminDiagnosticsCorrelator) -> Self {
+    fn new(
+        scenario: &str,
+        concurrency: usize,
+        correlator: AdminDiagnosticsCorrelator,
+        restart_target: Option<String>,
+    ) -> Self {
         Self {
             scenario: scenario.to_string(),
             concurrency,
@@ -96,12 +205,42 @@ impl SharedStepCollector {
             endpoint_503_skew: Mutex::new(BTreeMap::new()),
             sampled_503_events: Mutex::new(Vec::new()),
             correlator,
+            restart_target,
+            attempts: Mutex::new(FirstAttempts::default()),
         }
     }
 
     fn record_response(&self, res: Result<RawS3Response>, explicit_false_readiness: bool) -> bool {
+        self.record_result(res, explicit_false_readiness, true)
+    }
+
+    fn record_result(
+        &self,
+        res: Result<RawS3Response>,
+        explicit_false_readiness: bool,
+        valid_payload: bool,
+    ) -> bool {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
-        let Ok(resp) = res else {
+        let (operation, endpoint) = match &res {
+            Ok(resp) => (resp.operation, Some(resp.endpoint.as_str())),
+            Err(error) => error
+                .downcast_ref::<AttemptTarget>()
+                .map(|target| (target.operation, Some(target.endpoint.as_str())))
+                .unwrap_or(("unattributed", None)),
+        };
+        let direct_restart = !explicit_false_readiness
+            && endpoint.is_some()
+            && endpoint == self.restart_target.as_deref();
+        let record = |outcome| {
+            self.attempts.lock().record(
+                operation,
+                outcome,
+                direct_restart,
+                explicit_false_readiness,
+            )
+        };
+        let Ok(ref resp) = res else {
+            record(Outcome::Transport);
             self.transport_error_count.fetch_add(1, Ordering::Relaxed);
             return false;
         };
@@ -122,6 +261,10 @@ impl SharedStepCollector {
             resp.latency_us,
             health_was_200,
         ) {
+            record(Outcome::Unavailable(&ev.canonical_cause));
+            if !ev.embedded_in_200_xml && ev.subcause_header.as_deref().is_none_or(str::is_empty) {
+                self.attempts.lock().missing_subcause_headers += 1;
+            }
             self.http_503_count.fetch_add(1, Ordering::Relaxed);
             if ev.embedded_in_200_xml {
                 self.embedded_200_503_count.fetch_add(1, Ordering::Relaxed);
@@ -165,21 +308,26 @@ impl SharedStepCollector {
             return true;
         }
 
-        let code = resp.status.as_u16();
-        if (200..300).contains(&code) {
+        // These S3 operations may return an application error inside an HTTP 200.
+        let embedded_error = resp.status == http::StatusCode::OK
+            && matches!(
+                resp.operation,
+                "DeleteObjects" | "CompleteMultipartUpload" | "CopyObject" | "UploadPartCopy"
+            )
+            && !parse_s3_xml_errors(&resp.body).is_empty();
+        if resp.status.is_success() && !embedded_error && valid_payload {
+            record(Outcome::Success);
             self.ok_2xx_count.fetch_add(1, Ordering::Relaxed);
             self.ok_latency.lock().record(resp.latency_us);
-        } else if (400..500).contains(&code) {
-            // Note: HEAD/GET/DELETE on non-existent object during mixed delete races returns 404 NoSuchKey, which is normal S3 semantics.
-            if code == 404 && matches!(resp.operation, "GetObject" | "HeadObject" | "DeleteObject")
-            {
-                self.ok_2xx_count.fetch_add(1, Ordering::Relaxed);
-                self.ok_latency.lock().record(resp.latency_us);
-            } else {
+        } else if expected_hot_key_miss(&self.scenario, resp) {
+            record(Outcome::ExpectedNotFound);
+        } else {
+            record(Outcome::UnexpectedResponse);
+            if resp.status.is_client_error() {
                 self.http_4xx_count.fetch_add(1, Ordering::Relaxed);
+            } else if resp.status.is_server_error() {
+                self.http_500_count.fetch_add(1, Ordering::Relaxed);
             }
-        } else if code >= 500 {
-            self.http_500_count.fetch_add(1, Ordering::Relaxed);
         }
         false
     }
@@ -231,10 +379,17 @@ pub async fn execute_scenario(
         let before_otlp = otlp_store
             .map(OtlpMetricsStore::snapshot)
             .unwrap_or_default();
+        let restart_idx = 2;
+        let restart_target = (cfg.kind == ScenarioKind::ReadinessRecovery
+            && local_cluster
+                .as_ref()
+                .is_some_and(|cluster| cluster.node_count() >= 4))
+        .then(|| client.endpoints()[restart_idx].base_url.clone());
         let collector = Arc::new(SharedStepCollector::new(
             cfg.kind.as_str(),
             concurrency,
             correlator.clone(),
+            restart_target,
         ));
         let stop = Arc::new(AtomicBool::new(false));
         let step_started = Instant::now();
@@ -270,11 +425,11 @@ pub async fn execute_scenario(
         }
 
         if cfg.kind == ScenarioKind::ReadinessRecovery {
+            collector.attempts.lock().recovery_verified = Some(false);
             if let Some(cluster) = local_cluster.as_deref_mut()
                 && cluster.node_count() >= 4
             {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                let restart_idx = 2;
                 if cluster
                     .restart_node(restart_idx, Duration::from_millis(800))
                     .await
@@ -283,26 +438,39 @@ pub async fn execute_scenario(
                     // Immediately probe `/minio/health/cluster` on surviving & restarted nodes, and if 200 OK, issue immediate PutObject!
                     let probe_deadline = Instant::now() + Duration::from_secs(5);
                     while Instant::now() < probe_deadline {
-                        if let Ok(h) = client
-                            .send_unsigned_get(restart_idx, "/minio/health/cluster")
-                            .await
-                            && h.status == http::StatusCode::OK
-                        {
-                            let probe_key =
-                                format!("readiness-probe/{}", uuid::Uuid::new_v4().simple());
-                            let put_res = client
-                                .put_object_pinned(
-                                    &bucket,
-                                    &probe_key,
-                                    &payloads.small,
-                                    restart_idx,
-                                )
-                                .await;
-                            collector.record_response(put_res, true);
+                        let admission = tokio::time::timeout_at(
+                            probe_deadline.into(),
+                            crate::rejoin_probe::admission(client, restart_idx),
+                        )
+                        .await;
+                        match admission {
+                            Ok(crate::rejoin_probe::RejoinAdmission::ClusterOnly) => {
+                                collector.attempts.lock().cluster_only_probes += 1;
+                            }
+                            Ok(crate::rejoin_probe::RejoinAdmission::NodeAndClusterReady) => {
+                                let probe_key =
+                                    format!("readiness-probe/{}", uuid::Uuid::new_v4().simple());
+                                let put_res = client
+                                    .put_object_pinned(
+                                        &bucket,
+                                        &probe_key,
+                                        &payloads.small,
+                                        restart_idx,
+                                    )
+                                    .await;
+                                collector.record_response(put_res, true);
+                            }
+                            Ok(crate::rejoin_probe::RejoinAdmission::ClusterUnavailable) => {}
+                            Err(_) => break,
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
-                    let _ = cluster.wait_all_nodes_ready(Duration::from_secs(30)).await;
+                    let ready = cluster
+                        .wait_all_nodes_ready(Duration::from_secs(30))
+                        .await
+                        .is_ok();
+                    let mut attempts = collector.attempts.lock();
+                    attempts.recovery_verified = Some(ready && attempts.post_ready_successes > 0);
                 }
                 let remaining = step_duration.saturating_sub(step_started.elapsed());
                 if !remaining.is_zero() {
@@ -317,7 +485,7 @@ pub async fn execute_scenario(
 
         stop.store(true, Ordering::Relaxed);
         for h in handles {
-            let _ = h.await;
+            h.await?;
         }
         let elapsed_secs = step_started.elapsed().as_secs_f64().max(0.001);
 
@@ -336,7 +504,10 @@ pub async fn execute_scenario(
         if c503 > 0 && first_503_knee.is_none() {
             first_503_knee = Some(concurrency);
         }
-        if c503 == 0 && first_503_knee.is_none() {
+        if c503 == 0
+            && first_503_knee.is_none()
+            && collector.ok_2xx_count.load(Ordering::Relaxed) > 0
+        {
             max_zero_503 = Some(concurrency);
         }
 
@@ -352,6 +523,7 @@ pub async fn execute_scenario(
 
         let step_metrics = StepMetrics {
             concurrency,
+            first_attempts: Some(std::mem::take(&mut *collector.attempts.lock())),
             duration_secs: (elapsed_secs * 100.0).round() / 100.0,
             total_requests: total,
             qps: ((total as f64 / elapsed_secs) * 10.0).round() / 10.0,
@@ -415,9 +587,14 @@ async fn seed_bucket(
     part_payload: &PrehashedPayload,
 ) -> Result<()> {
     // Seed a copy-source object for UploadPartCopy
-    let _ = client
+    let response = client
         .put_object(bucket, "copy-src/part-template", part_payload)
         .await?;
+    anyhow::ensure!(
+        response.status.is_success(),
+        "copy source seed failed: {}",
+        response.status
+    );
 
     let sem = Arc::new(tokio::sync::Semaphore::new(32));
     let mut tasks = Vec::with_capacity(seed_count);
@@ -430,11 +607,17 @@ async fn seed_bucket(
             let _permit = permit;
             let prefix = idx % 8;
             let key = format!("seed/p{prefix}/obj-{idx:05}");
-            let _ = cli.put_object(&bkt, &key, &p).await;
+            let response = cli.put_object(&bkt, &key, &p).await?;
+            anyhow::ensure!(
+                response.status.is_success(),
+                "seed PUT failed for {key}: {}",
+                response.status
+            );
+            Ok::<(), anyhow::Error>(())
         }));
     }
     for t in tasks {
-        let _ = t.await;
+        t.await??;
     }
     Ok(())
 }
@@ -505,15 +688,15 @@ async fn run_single_worker_op(
                 }
             } else {
                 let key = format!("mp-upload/w{worker_id}/obj-{iter}");
-                let Ok((create_resp, maybe_uid)) =
-                    client.create_multipart_upload(bucket, &key).await
-                else {
-                    collector
-                        .transport_error_count
-                        .fetch_add(1, Ordering::Relaxed);
-                    return;
-                };
-                collector.record_response(Ok(create_resp), false);
+                let (create_resp, maybe_uid) =
+                    match client.create_multipart_upload(bucket, &key).await {
+                        Ok(created) => created,
+                        Err(error) => {
+                            collector.record_response(Err(error), false);
+                            return;
+                        }
+                    };
+                collector.record_result(Ok(create_resp), false, maybe_uid.is_some());
                 let Some(uid) = maybe_uid else {
                     return;
                 };
@@ -539,7 +722,8 @@ async fn run_single_worker_op(
                     };
                     match part_res {
                         Ok((resp, maybe_etag)) => {
-                            let is_503 = collector.record_response(Ok(resp), false);
+                            let is_503 =
+                                collector.record_result(Ok(resp), false, maybe_etag.is_some());
                             if let Some(etag) = maybe_etag.filter(|_| !is_503) {
                                 etags.push((pnum, etag));
                             } else {
@@ -555,6 +739,7 @@ async fn run_single_worker_op(
                     }
                 }
                 if aborted {
+                    // Compensating cleanup is outside the measured workload.
                     let _ = client.abort_multipart_upload(bucket, &key, &uid).await;
                 } else {
                     let _ = collector.record_response(
@@ -625,5 +810,103 @@ async fn shadow_retry_put(
                 .fetch_add(1, Ordering::Relaxed);
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod first_attempt_tests {
+    use super::*;
+    use crate::{config::HttpProtocolMode, signer::SigV4Signer};
+    use bytes::Bytes;
+    use http::{HeaderMap, StatusCode};
+
+    fn response(operation: &'static str, status: StatusCode, body: &'static [u8]) -> RawS3Response {
+        RawS3Response {
+            operation,
+            endpoint: "http://returning".into(),
+            status,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(body),
+            latency_us: 350,
+        }
+    }
+
+    #[test]
+    fn only_hot_object_read_races_allow_not_found() {
+        let missing = response(
+            "GetObject",
+            StatusCode::NOT_FOUND,
+            b"<Error><Code>NoSuchKey</Code></Error>",
+        );
+        assert!(expected_hot_key_miss("hot-key-contention", &missing));
+        assert!(!expected_hot_key_miss("read-list-saturation", &missing));
+        let no_bucket = response(
+            "GetObject",
+            StatusCode::NOT_FOUND,
+            b"<Error><Code>NoSuchBucket</Code></Error>",
+        );
+        assert!(!expected_hot_key_miss("hot-key-contention", &no_bucket));
+        assert!(expected_hot_key_miss(
+            "hot-key-contention",
+            &response("HeadObject", StatusCode::NOT_FOUND, b"")
+        ));
+    }
+
+    #[tokio::test]
+    async fn attempt_outcomes_and_restart_lanes_are_disjoint() {
+        let client = ZeroRetryS3Client::new(
+            &["http://127.0.0.1:1".into()],
+            SigV4Signer::new("test", "test", "us-east-1"),
+            HttpProtocolMode::Http1,
+            false,
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let diagnostics = AdminDiagnosticsCorrelator::start(client);
+        let counts = SharedStepCollector::new(
+            "readiness-recovery",
+            64,
+            diagnostics.clone(),
+            Some("http://returning".into()),
+        );
+        let unavailable = response(
+            "PutObject",
+            StatusCode::SERVICE_UNAVAILABLE,
+            b"<Error><Code>SlowDown</Code></Error>",
+        );
+        assert!(counts.record_response(Ok(unavailable), true));
+        counts.record_response(
+            Err(anyhow::Error::new(AttemptTarget {
+                operation: "CreateMultipartUpload",
+                endpoint: "http://returning".into(),
+            })),
+            false,
+        );
+        counts.record_response(Ok(response("PutObject", StatusCode::OK, b"")), true);
+        counts.record_response(
+            Ok(response(
+                "DeleteObjects",
+                StatusCode::OK,
+                b"<DeleteResult><Error><Code>AccessDenied</Code></Error></DeleteResult>",
+            )),
+            false,
+        );
+        let evidence = counts.attempts.lock();
+        assert_eq!(evidence.post_ready_probes, 2);
+        assert_eq!(evidence.post_ready_successes, 1);
+        assert_eq!(evidence.operations["PutObject"].success, 1);
+        assert_eq!(evidence.operations["PutObject"].unavailable(), 1);
+        assert_eq!(
+            evidence.restart_target["CreateMultipartUpload"].transport,
+            1
+        );
+        assert_eq!(
+            evidence.restart_target["DeleteObjects"].unexpected_response,
+            1
+        );
+        assert_eq!(evidence.missing_subcause_headers, 1);
+        assert_eq!(counts.total_requests.load(Ordering::Relaxed), 4);
+        assert_eq!(counts.ok_latency.lock().summary().count, 1);
+        diagnostics.stop_and_take_evidence();
     }
 }
