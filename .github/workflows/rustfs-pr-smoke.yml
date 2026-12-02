@@ -11,6 +11,7 @@ on:
       - .github/workflows/rustfs-functional-chain.yml
       - scripts/run_validation_case.sh
       - scripts/validation_scanner_all_in_one/**
+      - scripts/validation_listing/**
       - scripts/perf_gate/**
       - rustfs-scanner-all-in-one-test.sh
       - rustfs-scanner-perf-gate.sh
@@ -19,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       smoke_image:
-        description: Optional RustFS Docker image for live single-node 4-disk smoke execution
+        description: Optional RustFS candidate image for live single-node smoke tests
         type: string
         required: false
         default: ''
@@ -57,6 +58,7 @@ jobs:
       - name: Verify shell syntax
         run: |
           set -euo pipefail
+          bash -n scripts/validation_listing/slow_get_budget.sh
           bash -n scripts/run_validation_case.sh \
             rustfs-scanner-all-in-one-test.sh \
             scripts/validation_scanner_all_in_one/run_case.sh \
@@ -96,6 +98,11 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
+
+      - name: Verify LIST admission while a slow GET holds its slot
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+        run: scripts/validation_listing/slow_get_budget.sh "$RUSTFS_SMOKE_IMAGE"
 
       - name: Run lightweight single-node 4-disk smoke profile
         env:
