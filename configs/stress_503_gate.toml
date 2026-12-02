@@ -4,6 +4,8 @@ description = "Pre-release high-concurrency zero-retry S3 stress & HTTP 503 root
 [gate_policy]
 safe_concurrency_ceiling = 128
 max_safe_step_503_rate = 0.002
+# Count measured first attempts before interpreting a step error rate.
+min_step_attempts = 100
 max_http_500_count = 0
 max_false_readiness_503_count = 0
 require_subcause_header = false
