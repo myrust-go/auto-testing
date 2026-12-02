@@ -3,6 +3,7 @@
   "profile_id": "rustfs-aws-s3-rfc-v1",
   "description": "Semantic-filtered AWS S3 RFC conformance profile for RustFS across Ceph s3-tests and MinIO mint, excluding vendor-proprietary Ceph RGW and MinIO/KES extensions.",
   "ceph-s3-tests": {
+    "reference_revision": "5522d1c351f75bc00ae0f64f742f3f095f5939d9",
     "pytest_marker_expression": "not ceph and not radosgw and not keystone and not swift and not tenant and not rgw_admin and not sse_kms",
     "selected_rfc_capabilities": [
       "bucket_crud",
@@ -18,8 +19,8 @@
       "presigned_urls"
     ],
     "selected_modules": [
-      "s3tests_boto3/functional/test_s3.py",
-      "s3tests_boto3/functional/test_headers.py"
+      "s3tests/functional/test_s3.py",
+      "s3tests/functional/test_headers.py"
     ],
     "include_patterns": [
       "(?i)(bucket|list_objects|multipart|range|if_match|if_none_match|if_modified_since|if_unmodified_since|tagging|versioning|object_lock|retention|legal_hold|checksum|cors|presign|post_object|put_object|get_object|head_object|delete_object|copy_object)"
@@ -43,9 +44,10 @@
     ]
   },
   "minio-mint": {
+    "reference_revision": "12559d50625b722d11fd798ae8ac2fb204e66dd1",
     "allowed_targets": [
-      "aws-sdk-go",
-      "aws-sdk-java",
+      "aws-sdk-go-v2",
+      "aws-sdk-java-v2",
       "aws-sdk-php",
       "aws-sdk-ruby",
       "awscli",
@@ -69,38 +71,38 @@
   "baseline": {
     "zero_regression_policy": true,
     "passing_baseline_cases": [
-      "s3tests_boto3.functional.test_s3::test_bucket_list_empty",
-      "s3tests_boto3.functional.test_s3::test_bucket_create_delete",
-      "s3tests_boto3.functional.test_s3::test_bucket_listv2_maxkeys",
-      "s3tests_boto3.functional.test_s3::test_multipart_upload_small",
-      "s3tests_boto3.functional.test_s3::test_ranged_request_response_code",
-      "s3tests_boto3.functional.test_s3::test_put_object_if_match_good",
-      "s3tests_boto3.functional.test_s3::test_object_tagging_put_get_delete",
-      "s3tests_boto3.functional.test_s3::test_versioning_obj_create_read_remove",
-      "s3tests_boto3.functional.test_s3::test_object_lock_put_obj_lock_retention",
-      "s3tests_boto3.functional.test_s3::test_checksum_sha256_roundtrip",
-      "s3tests_boto3.functional.test_s3::test_set_cors_origin_wildcard",
-      "s3tests_boto3.functional.test_s3::test_presigned_url_get_put",
-      "aws-sdk-go::PutObject",
-      "aws-sdk-java::MultipartUpload",
-      "awscli::s3api_copy_object",
-      "s3cmd::sync_roundtrip"
+      "s3tests.functional.test_s3::test_bucket_list_empty",
+      "s3tests.functional.test_s3::test_bucket_create_delete",
+      "s3tests.functional.test_s3::test_bucket_listv2_maxkeys_one",
+      "s3tests.functional.test_s3::test_multipart_upload_multiple_sizes",
+      "s3tests.functional.test_s3::test_ranged_request_invalid_range",
+      "s3tests.functional.test_s3::test_put_object_ifmatch_good",
+      "s3tests.functional.test_s3::test_get_obj_tagging",
+      "s3tests.functional.test_s3::test_versioning_obj_create_read_remove",
+      "s3tests.functional.test_s3::test_object_lock_put_obj_retention",
+      "s3tests.functional.test_s3::test_object_checksum_sha256",
+      "s3tests.functional.test_s3::test_set_cors",
+      "s3tests.functional.test_s3::test_cors_presigned_put_object",
+      "aws-sdk-go-v2::testBasicObjectOperations",
+      "aws-sdk-java-v2::S3Client.createBucket",
+      "awscli::make_bucket",
+      "s3cmd::test_sync_list_objects"
     ],
     "known_unsupported": [
       {
-        "id": "s3tests_boto3.functional.test_s3::test_object_acl_xml_grant_email",
+        "id": "s3tests.functional.test_s3::test_object_acl_xml_grant_email",
         "suite": "ceph-s3-tests",
         "pattern": "(?i)test_.*acl.*(grant_email|canonical_user_acl_xml)",
         "reason": "RustFS enforces BucketOwnerEnforced IAM policy access control and does not implement legacy AWS email-grantee XML ACL grants."
       },
       {
-        "id": "s3tests_boto3.functional.test_s3::test_bucket_website_redirect_all",
+        "id": "s3tests.functional.test_s3::test_bucket_website_redirect_all",
         "suite": "ceph-s3-tests",
         "pattern": "(?i)test_bucket_website_.*",
         "reason": "Static S3 Website redirect routing rules (?website) are outside core object storage scope in RustFS."
       },
       {
-        "id": "s3tests_boto3.functional.test_s3::test_object_request_payer_requester",
+        "id": "s3tests.functional.test_s3::test_object_request_payer_requester",
         "suite": "ceph-s3-tests",
         "pattern": "(?i)test_.*request_payer.*",
         "reason": "AWS public-cloud Requester Pays billing headers (?requestPayment) do not apply to self-hosted RustFS deployments."

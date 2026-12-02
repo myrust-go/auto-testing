@@ -22,6 +22,7 @@ import sys
 import tempfile
 from typing import Any, Iterator, Sequence
 from urllib.parse import urlparse
+from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 
@@ -97,6 +98,7 @@ class LoadedProfile:
     profile_id: str
     schema_version: str
     description: str
+    ceph_reference_revision: str
     pytest_marker_expression: str
     selected_rfc_capabilities: list[str]
     selected_modules: list[str]
@@ -104,6 +106,7 @@ class LoadedProfile:
     ceph_exclude_markers: set[str]
     ceph_exclude_patterns: list[re.Pattern[str]]
     mint_allowed_targets: list[str]
+    mint_reference_revision: str
     mint_excluded_targets: list[str]
     mint_exclude_patterns: list[re.Pattern[str]]
     zero_regression_policy: bool
@@ -224,6 +227,7 @@ def load_profile(profile_path: Path, baseline_path: Path | None = None) -> Loade
         profile_id=str(raw.get("profile_id") or "rustfs-s3-conformance"),
         schema_version=str(raw.get("schema_version") or "1.0"),
         description=str(raw.get("description") or ""),
+        ceph_reference_revision=str(ceph.get("reference_revision") or ""),
         pytest_marker_expression=str(ceph.get("pytest_marker_expression") or "").strip(),
         selected_rfc_capabilities=[str(x) for x in (ceph.get("selected_rfc_capabilities") or [])],
         selected_modules=[str(x) for x in (ceph.get("selected_modules") or [])],
@@ -235,6 +239,7 @@ def load_profile(profile_path: Path, baseline_path: Path | None = None) -> Loade
             ceph.get("exclude_patterns") or [], "ceph-s3-tests.exclude_patterns"
         ),
         mint_allowed_targets=[str(x) for x in (mint.get("allowed_targets") or [])],
+        mint_reference_revision=str(mint.get("reference_revision") or ""),
         mint_excluded_targets=[str(x) for x in (mint.get("excluded_targets") or [])],
         mint_exclude_patterns=_compile_patterns(
             mint.get("exclude_patterns") or [], "minio-mint.exclude_patterns"
@@ -276,6 +281,14 @@ def render_s3tests_conf(
     alt_ak = alt_access_key or access_key
     alt_sk = alt_secret_key or secret_key
     ca_line = f"ca_certs_file = {tls_ca_bundle}\n" if tls_ca_bundle is not None else ""
+    # The two S3 modules require an IAM fixture section during import. Give it
+    # an unconfigured identity so upstream teardown cannot delete IAM roles on
+    # the target through the caller's S3 administrator credentials.
+    iam_sections = "\n".join(
+        f"[{name}]\nuser_id = rustfs-conformance-unused\ndisplay_name = RustFS Conformance\n"
+        f"email = unused@rustfs.local\naccess_key = {uuid4().hex}\nsecret_key = {uuid4().hex}\n"
+        for name in ("iam", "iam root", "iam alt root")
+    )
     return (
         "[DEFAULT]\n"
         f"host = {host}\n"
@@ -291,8 +304,8 @@ def render_s3tests_conf(
         f"port = {port}\n"
         f"is_secure = {'True' if is_secure else 'False'}\n"
         f"region = {region}\n"
-        " user_id = rustfs-main\n".lstrip(" ")
-        + "display_name = RustFS Conformance Main\n"
+        "user_id = rustfs-main\n"
+        "display_name = RustFS Conformance Main\n"
         "email = main@rustfs.local\n"
         f"access_key = {access_key}\n"
         f"secret_key = {secret_key}\n\n"
@@ -305,7 +318,11 @@ def render_s3tests_conf(
         "display_name = RustFS Conformance Alt\n"
         "email = alt@rustfs.local\n"
         f"access_key = {alt_ak}\n"
-        f"secret_key = {alt_sk}\n"
+        f"secret_key = {alt_sk}\n\n"
+        "[s3 tenant]\n"
+        "tenant =\nuser_id = rustfs-main\ndisplay_name = RustFS Conformance\nemail = main@rustfs.local\n"
+        f"access_key = {access_key}\nsecret_key = {secret_key}\n\n"
+        f"{iam_sections}"
     )
 
 
@@ -570,7 +587,7 @@ def parse_mint_jsonl(jsonl_path: Path, secrets: Sequence[str] = ()) -> list[RawC
         status_upper = str(entry.get("status") or "FAIL").strip().upper()
         if status_upper == "PASS":
             raw_status = "pass"
-        elif status_upper in ("NA", "SKIP", "SKIPPED"):
+        elif status_upper in ("NA", "SKIP", "SKIPPED", "IGNORED"):
             raw_status = "skip"
         else:
             raw_status = "fail"
@@ -624,6 +641,19 @@ def build_synthetic_excluded_mint_targets(profile: LoadedProfile) -> list[Classi
     return records
 
 
+def verify_source_revision(source_dir: Path, expected: str, suite: str) -> None:
+    if not expected:
+        return
+    if not re.fullmatch(r"[0-9a-f]{40}", expected):
+        raise ConformanceConfigError(f"{suite} profile reference_revision must be a full Git SHA")
+    result = subprocess.run(["git", "rev-parse", "--show-toplevel", "HEAD"], cwd=source_dir,
+                            capture_output=True, text=True, check=False)
+    lines = result.stdout.splitlines()
+    if (result.returncode != 0 or len(lines) != 2 or Path(lines[0]).resolve() != source_dir.resolve()
+            or lines[1] != expected):
+        raise ConformanceConfigError(f"{suite} requires a checkout at {expected}")
+
+
 def execute_ceph_s3_tests(
     *,
     s3_tests_dir: Path,
@@ -639,19 +669,17 @@ def execute_ceph_s3_tests(
     """Execute pytest against Ceph s3-tests using a temporary 0600 s3tests.conf."""
     if not s3_tests_dir.is_dir():
         raise ConformanceConfigError(f"--s3-tests-dir does not exist: {s3_tests_dir}")
+    verify_source_revision(s3_tests_dir, profile.ceph_reference_revision, SUITE_CEPH)
 
     junit_out = output_dir / "ceph-s3-tests-junit.xml"
     junit_out.unlink(missing_ok=True)
     pytest_bin = shutil.which("pytest")
     cmd_prefix = [pytest_bin] if pytest_bin else [sys.executable, "-m", "pytest"]
 
-    selected_paths = [
-        str(s3_tests_dir / mod)
-        for mod in profile.selected_modules
-        if (s3_tests_dir / mod).exists()
-    ]
-    if not selected_paths:
-        selected_paths = [str(s3_tests_dir)]
+    selected_paths = [(s3_tests_dir / module).resolve() for module in profile.selected_modules]
+    missing_paths = [module.name for module in selected_paths if not module.is_file()]
+    if missing_paths:
+        raise ConformanceConfigError(f"missing Ceph modules: {', '.join(missing_paths)}")
 
     with temporary_s3tests_conf(
         endpoint=endpoint,
@@ -667,7 +695,7 @@ def execute_ceph_s3_tests(
         ]
         if profile.pytest_marker_expression:
             cmd.extend(["-m", profile.pytest_marker_expression])
-        cmd.extend(selected_paths)
+        cmd.extend(str(path) for path in selected_paths or [s3_tests_dir.resolve()])
 
         env = {
             **os.environ,
@@ -716,6 +744,7 @@ def execute_minio_mint(
     endpoint: str,
     access_key: str,
     secret_key: str,
+    region: str,
     tls_ca_bundle: Path | None,
     output_dir: Path,
     secrets: Sequence[str],
@@ -723,59 +752,60 @@ def execute_minio_mint(
     """Execute allowed AWS S3 SDK targets inside a MinIO Mint directory."""
     if not mint_dir.is_dir():
         raise ConformanceConfigError(f"--mint-dir does not exist: {mint_dir}")
+    verify_source_revision(mint_dir, profile.mint_reference_revision, SUITE_MINT)
 
     host, port, is_secure = parse_endpoint_components(endpoint)
-    mint_log_dir = output_dir / "mint-logs"
-    mint_log_dir.mkdir(parents=True, exist_ok=True)
     combined_jsonl = output_dir / "mint-results.jsonl"
     collected_lines: list[str] = []
 
     for target in profile.mint_allowed_targets:
-        target_script = mint_dir / "run" / "core" / target / "run.sh"
-        mint_entrypoint = mint_dir / "entrypoint.sh"
-        target_log_dir = mint_log_dir / target
-        target_log_dir.mkdir(parents=True, exist_ok=True)
-        log_file = target_log_dir / "log.json"
-        log_file.unlink(missing_ok=True)
-
-        if target_script.is_file():
-            cmd = ["bash", str(target_script)]
-        elif mint_entrypoint.is_file():
-            cmd = ["bash", str(mint_entrypoint), target]
-        else:
+        target_dir = mint_dir.resolve() / "run" / "core" / target
+        if not (target_dir / "run.sh").is_file():
             raise ConformanceConfigError(
                 f"Mint target runner not found for {target!r} under {mint_dir}"
             )
 
-        env = {
-            **os.environ,
-            "SERVER_ENDPOINT": f"{host}:{port}",
-            "ACCESS_KEY": access_key,
-            "SECRET_KEY": secret_key,
-            "ENABLE_HTTPS": "1" if is_secure else "0",
-            "MINT_MODE": "core",
-            "MINT_LOG_DIR": str(target_log_dir),
-        }
-        if tls_ca_bundle is not None:
-            env["SSL_CERT_FILE"] = str(tls_ca_bundle)
-            env["AWS_CA_BUNDLE"] = str(tls_ca_bundle)
+        with tempfile.TemporaryDirectory(prefix="rustfs-mint-target-") as work:
+            work_dir = Path(work)
+            log_file = work_dir / "log.json"
+            error_file = work_dir / "error.log"
+            env = {
+                **os.environ,
+                "SERVER_ENDPOINT": f"{host}:{port}",
+                "SERVER_REGION": region,
+                "ACCESS_KEY": access_key,
+                "SECRET_KEY": secret_key,
+                "AWS_ACCESS_KEY_ID": access_key,
+                "AWS_SECRET_ACCESS_KEY": secret_key,
+                "AWS_DEFAULT_REGION": region,
+                "ENABLE_HTTPS": "1" if is_secure else "0",
+                "ENABLE_VIRTUAL_STYLE": "0",
+                "MINT_MODE": "core",
+                "MINT_LOG_DIR": work,
+                "MINT_DATA_DIR": os.environ.get("MINT_DATA_DIR", str(mint_dir.resolve() / "data")),
+                "AWS_CONFIG_FILE": str(work_dir / "aws-config"),
+                "AWS_SHARED_CREDENTIALS_FILE": str(work_dir / "aws-credentials"),
+            }
+            env.pop("AWS_SESSION_TOKEN", None)
+            env.pop("AWS_SECURITY_TOKEN", None)
+            if tls_ca_bundle is not None:
+                env["SSL_CERT_FILE"] = str(tls_ca_bundle)
+                env["AWS_CA_BUNDLE"] = str(tls_ca_bundle)
 
-        completed = subprocess.run(
-            cmd,
-            cwd=str(mint_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if completed.returncode != 0:
-            detail = redact_secrets(completed.stderr.strip()[:400], secrets)
-            raise ConformanceConfigError(f"Mint target {target!r} exited {completed.returncode}: {detail}")
-        if log_file.is_file():
-            target_lines = [line for line in log_file.read_text(encoding="utf-8", errors="replace").splitlines()
-                            if line.strip()]
-        else:
-            target_lines = [line for line in completed.stdout.splitlines() if line.strip().startswith("{")]
+            completed = subprocess.run(["bash", "run.sh", str(log_file), str(error_file)], cwd=target_dir,
+                                       env=env, capture_output=True, text=True, check=False)
+            if completed.returncode != 0:
+                diagnostic = completed.stderr
+                for path in (error_file, log_file):
+                    if path.is_file() and not diagnostic.strip():
+                        diagnostic = path.read_text(encoding="utf-8", errors="replace")[-400:]
+                detail = redact_secrets(diagnostic.strip()[:400], secrets)
+                raise ConformanceConfigError(f"Mint target {target!r} exited {completed.returncode}: {detail}")
+            if log_file.is_file():
+                target_lines = [line for line in log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                                if line.strip()]
+            else:
+                target_lines = [line for line in completed.stdout.splitlines() if line.strip().startswith("{")]
         if not target_lines:
             raise ConformanceConfigError(f"Mint target {target!r} produced no test results")
         collected_lines.extend(redact_secrets(line, secrets) for line in target_lines)
@@ -806,6 +836,7 @@ def build_execution_plan(
             "tls_ca_bundle": str(tls_ca_bundle) if tls_ca_bundle else None,
         },
         SUITE_CEPH: {
+            "reference_revision": profile.ceph_reference_revision,
             "pytest_marker_expression": profile.pytest_marker_expression,
             "selected_rfc_capabilities": profile.selected_rfc_capabilities,
             "selected_modules": profile.selected_modules,
@@ -821,6 +852,7 @@ def build_execution_plan(
             ],
         },
         SUITE_MINT: {
+            "reference_revision": profile.mint_reference_revision,
             "allowed_targets": profile.mint_allowed_targets,
             "excluded_targets": profile.mint_excluded_targets,
             "exclude_patterns": [p.pattern for p in profile.mint_exclude_patterns],
@@ -1000,10 +1032,10 @@ def run_conformance(
     classified: list[ClassifiedCaseResult] = []
     execution_errors: list[str] = []
     if mode in ("all", SUITE_CEPH):
-        if junit_xml is not None:
-            raw_ceph = parse_junit_xml(junit_xml, secrets=secrets)
-        elif s3_tests_dir is not None:
-            try:
+        try:
+            if junit_xml is not None:
+                raw_ceph = parse_junit_xml(junit_xml, secrets=secrets)
+            elif s3_tests_dir is not None:
                 raw_ceph = execute_ceph_s3_tests(
                     s3_tests_dir=s3_tests_dir,
                     profile=profile,
@@ -1015,38 +1047,35 @@ def run_conformance(
                     output_dir=resolved_output,
                     secrets=secrets,
                 )
-            except (ConformanceConfigError, OSError) as exc:
-                execution_errors.append(f"{SUITE_CEPH}: {exc}")
-                raw_ceph = []
-        else:
-            raise ConformanceConfigError(
-                f"--mode {mode} requires --s3-tests-dir (or --junit-xml for offline JUnit evaluation)"
-            )
+            else:
+                raise ConformanceConfigError("provide --s3-tests-dir or --junit-xml")
+        except (ConformanceConfigError, OSError) as exc:
+            execution_errors.append(f"{SUITE_CEPH}: {exc}")
+            raw_ceph = []
         classified.extend(classify_case(item, profile, secrets=secrets) for item in raw_ceph)
 
     if mode in ("all", SUITE_MINT):
-        if mint_jsonl is not None:
-            raw_mint = parse_mint_jsonl(mint_jsonl, secrets=secrets)
-        elif mint_dir is not None:
-            try:
+        try:
+            if mint_jsonl is not None:
+                raw_mint = parse_mint_jsonl(mint_jsonl, secrets=secrets)
+            elif mint_dir is not None:
                 raw_mint = execute_minio_mint(
                     mint_dir=mint_dir,
                     profile=profile,
                     endpoint=endpoint,
                     access_key=access_key,
                     secret_key=secret_key,
+                    region=region,
                     tls_ca_bundle=tls_ca_bundle,
                     output_dir=resolved_output,
                     secrets=secrets,
                 )
-            except (ConformanceConfigError, OSError) as exc:
-                execution_errors.append(f"{SUITE_MINT}: {exc}")
-                raw_mint = []
-            classified.extend(build_synthetic_excluded_mint_targets(profile))
-        else:
-            raise ConformanceConfigError(
-                f"--mode {mode} requires --mint-dir (or --mint-jsonl for offline Mint evaluation)"
-            )
+                classified.extend(build_synthetic_excluded_mint_targets(profile))
+            else:
+                raise ConformanceConfigError("provide --mint-dir or --mint-jsonl")
+        except (ConformanceConfigError, OSError) as exc:
+            execution_errors.append(f"{SUITE_MINT}: {exc}")
+            raw_mint = []
         classified.extend(classify_case(item, profile, secrets=secrets) for item in raw_mint)
 
     summary = summarize_results(

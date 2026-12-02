@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from configparser import ConfigParser
 import json
 import os
 from pathlib import Path
@@ -37,33 +38,41 @@ class S3ConformanceRunnerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.profile = load_profile(DEFAULT_PROFILE_PATH)
 
+    def fixture_profile(self, root: Path) -> Path:
+        profile = json.loads(DEFAULT_PROFILE_PATH.read_text())
+        for suite in (SUITE_CEPH, SUITE_MINT):
+            del profile[suite]["reference_revision"]
+        path = root / "fixture-profile.json"
+        path.write_text(json.dumps(profile))
+        return path
+
     def test_profile_excludes_ceph_rgw_proprietary_markers_and_patterns(self) -> None:
         vendor_cases = [
             RawCaseResult(
                 suite=SUITE_CEPH,
-                case_id="s3tests_boto3.functional.test_s3::test_rgw_multisite_sync",
+                case_id="s3tests.functional.test_s3::test_rgw_multisite_sync",
                 raw_status="fail",
                 markers=("ceph",),
             ),
             RawCaseResult(
                 suite=SUITE_CEPH,
-                case_id="s3tests_boto3.functional.test_s3::test_keystone_swift_auth",
+                case_id="s3tests.functional.test_s3::test_keystone_swift_auth",
                 raw_status="error",
                 markers=("keystone", "swift"),
             ),
             RawCaseResult(
                 suite=SUITE_CEPH,
-                case_id="s3tests_boto3.functional.test_s3::test_tenant$bucket_acl",
+                case_id="s3tests.functional.test_s3::test_tenant$bucket_acl",
                 raw_status="fail",
             ),
             RawCaseResult(
                 suite=SUITE_CEPH,
-                case_id="s3tests_boto3.functional.test_s3::test_rgw_admin_quota",
+                case_id="s3tests.functional.test_s3::test_rgw_admin_quota",
                 raw_status="fail",
             ),
             RawCaseResult(
                 suite=SUITE_CEPH,
-                case_id="s3tests_boto3.functional.test_s3::test_sse_kms_barbican_key",
+                case_id="s3tests.functional.test_s3::test_sse_kms_barbican_key",
                 raw_status="fail",
             ),
         ]
@@ -115,9 +124,9 @@ class S3ConformanceRunnerTests(unittest.TestCase):
             ),
             RawCaseResult(
                 suite=SUITE_MINT,
-                case_id="aws-sdk-go::PutObjectWithHeader_x-minio-extract",
+                case_id="aws-sdk-go-v2::PutObjectWithHeader_x-minio-extract",
                 raw_status="fail",
-                target="aws-sdk-go",
+                target="aws-sdk-go-v2",
                 message="server rejected x-minio-deployment-id extension",
             ),
         ]
@@ -133,7 +142,7 @@ class S3ConformanceRunnerTests(unittest.TestCase):
         passing = classify_case(
             RawCaseResult(
                 suite=SUITE_CEPH,
-                case_id="s3tests_boto3.functional.test_s3::test_multipart_upload_small",
+                case_id="s3tests.functional.test_s3::test_multipart_upload_multiple_sizes",
                 raw_status="pass",
             ),
             self.profile,
@@ -143,7 +152,7 @@ class S3ConformanceRunnerTests(unittest.TestCase):
         known = classify_case(
             RawCaseResult(
                 suite=SUITE_CEPH,
-                case_id="s3tests_boto3.functional.test_s3::test_object_acl_xml_grant_email",
+                case_id="s3tests.functional.test_s3::test_object_acl_xml_grant_email",
                 raw_status="fail",
             ),
             self.profile,
@@ -154,9 +163,9 @@ class S3ConformanceRunnerTests(unittest.TestCase):
         unexpected_fail = classify_case(
             RawCaseResult(
                 suite=SUITE_MINT,
-                case_id="aws-sdk-java::PutObjectConditionalIfNoneMatch",
+                case_id="aws-sdk-java-v2::PutObjectConditionalIfNoneMatch",
                 raw_status="fail",
-                target="aws-sdk-java",
+                target="aws-sdk-java-v2",
             ),
             self.profile,
         )
@@ -170,11 +179,11 @@ class S3ConformanceRunnerTests(unittest.TestCase):
                 json.dumps(
                     {
                         "passing_baseline_cases": [
-                            "s3tests_boto3.functional.test_s3::test_range_regression_guard"
+                            "s3tests.functional.test_s3::test_range_regression_guard"
                         ],
                         "known_unsupported": [
                             {
-                                "id": "s3tests_boto3.functional.test_s3::test_range_regression_guard",
+                                "id": "s3tests.functional.test_s3::test_range_regression_guard",
                                 "suite": SUITE_CEPH,
                                 "reason": "Attempted override should never mask a passing baseline regression.",
                             }
@@ -188,8 +197,8 @@ class S3ConformanceRunnerTests(unittest.TestCase):
                 """<?xml version="1.0" encoding="utf-8"?>
 <testsuites>
   <testsuite name="pytest" tests="2">
-    <testcase classname="s3tests_boto3.functional.test_s3" name="test_bucket_list_empty" time="0.12" />
-    <testcase classname="s3tests_boto3.functional.test_s3" name="test_range_regression_guard" time="0.25">
+    <testcase classname="s3tests.functional.test_s3" name="test_bucket_list_empty" time="0.12" />
+    <testcase classname="s3tests.functional.test_s3" name="test_range_regression_guard" time="0.25">
       <failure message="AssertionError: expected 206 Partial Content">Traceback</failure>
     </testcase>
   </testsuite>
@@ -226,8 +235,8 @@ class S3ConformanceRunnerTests(unittest.TestCase):
             jsonl = root / "mint.jsonl"
             entries = [
                 {
-                    "name": "aws-sdk-go: PutObject",
-                    "function": "PutObject",
+                    "name": "aws-sdk-go-v2: testBasicObjectOperations",
+                    "function": "testBasicObjectOperations",
                     "status": "PASS",
                     "duration": 18,
                 },
@@ -243,9 +252,9 @@ class S3ConformanceRunnerTests(unittest.TestCase):
                     "status": "FAIL",
                     "error": "NotImplemented",
                 },
-                {"target": "aws-sdk-java", "function": "MultipartUpload", "status": "PASS"},
-                {"target": "awscli", "function": "s3api_copy_object", "status": "PASS"},
-                {"target": "s3cmd", "function": "sync_roundtrip", "status": "PASS"},
+                {"target": "aws-sdk-java-v2", "function": "S3Client.createBucket", "status": "PASS"},
+                {"target": "awscli", "function": "make_bucket", "status": "PASS"},
+                {"target": "s3cmd", "function": "test_sync_list_objects", "status": "PASS"},
             ]
             jsonl.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
 
@@ -284,20 +293,25 @@ class S3ConformanceRunnerTests(unittest.TestCase):
             self.assertEqual(set(summary["missing_baseline_cases"]), self.profile.passing_baseline_cases)
             self.assertIn("Incomplete Conformance Evidence", (out / "conformance-report.md").read_text())
 
-            mint.write_text('{"target":"aws-sdk-go","function":"PutObject","status":"PASS"}\n')
+            mint.write_text('{"target":"aws-sdk-go-v2","function":"testBasicObjectOperations","status":"PASS"}\n')
             exit_code, summary = run_conformance(mode=SUITE_MINT, profile_path=DEFAULT_PROFILE_PATH,
                                                  mint_jsonl=mint, output_dir=out)
             self.assertEqual(exit_code, 1)
             self.assertEqual(summary["suites_without_passes"], [])
             self.assertEqual(summary["missing_baseline_cases"],
-                             ["aws-sdk-java::MultipartUpload", "awscli::s3api_copy_object", "s3cmd::sync_roundtrip"])
+                             ["aws-sdk-java-v2::S3Client.createBucket", "awscli::make_bucket", "s3cmd::test_sync_list_objects"])
 
     def test_failed_pytest_cannot_pass_with_passing_or_stale_xml(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             junit = root / "ceph-s3-tests-junit.xml"
+            profile = self.fixture_profile(root)
+            for module in self.profile.selected_modules:
+                path = root / module
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
             case_xml = ('<testsuite tests="1"><testcase name="test_bucket_list_empty" '
-                        'classname="s3tests_boto3.functional.test_s3"/></testsuite>')
+                        'classname="s3tests.functional.test_s3"/></testsuite>')
             for return_code, writes_xml in ((5, True), (1, True), (0, False)):
                 with self.subTest(return_code=return_code, writes_xml=writes_xml):
                     junit.write_text(case_xml, encoding="utf-8")
@@ -308,7 +322,7 @@ class S3ConformanceRunnerTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, return_code, stdout="", stderr="")
 
                     with patch("scripts.s3_conformance_runner.subprocess.run", side_effect=run):
-                        exit_code, summary = run_conformance(mode=SUITE_CEPH, profile_path=DEFAULT_PROFILE_PATH,
+                        exit_code, summary = run_conformance(mode=SUITE_CEPH, profile_path=profile,
                                                              s3_tests_dir=root, output_dir=root)
                     self.assertEqual(exit_code, 1)
                     self.assertTrue(summary["execution_errors"])
@@ -321,6 +335,18 @@ class S3ConformanceRunnerTests(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             self.assertIsNone(summary["gate_passed"])
             self.assertIn("NOT RUN", (out / "conformance-report.md").read_text())
+            for suite in (SUITE_CEPH, SUITE_MINT):
+                self.assertRegex(summary["plan"][suite]["reference_revision"], r"^[0-9a-f]{40}$")
+
+    def test_default_live_profile_requires_pinned_source_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exit_code, summary = run_conformance(mode="all", profile_path=DEFAULT_PROFILE_PATH,
+                                                 s3_tests_dir=root, mint_dir=root, output_dir=root)
+            self.assertEqual(exit_code, 1)
+            self.assertEqual(len(summary["execution_errors"]), 2)
+            self.assertIn(self.profile.ceph_reference_revision, summary["execution_errors"][0])
+            self.assertIn(self.profile.mint_reference_revision, summary["execution_errors"][1])
 
     def test_secret_redaction_and_temporary_conf_permissions(self) -> None:
         ak = "AKIAIOSFODNN7EXAMPLE"
@@ -337,6 +363,12 @@ class S3ConformanceRunnerTests(unittest.TestCase):
             self.assertEqual(mode, 0o600)
             live_content = conf_path.read_text(encoding="utf-8")
             self.assertIn(sk, live_content)
+            config = ConfigParser()
+            config.read_string(live_content)
+            self.assertEqual(config.get("s3 main", "user_id"), "rustfs-main")
+            self.assertEqual(config.get("s3 tenant", "tenant"), "")
+            for section in ("iam", "iam root", "iam alt root"):
+                self.assertNotEqual(config.get(section, "access_key"), ak)
         self.assertFalse(conf_path.exists())
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -345,7 +377,7 @@ class S3ConformanceRunnerTests(unittest.TestCase):
             junit_file.write_text(
                 f"""<?xml version="1.0" encoding="utf-8"?>
 <testsuite name="pytest" tests="1">
-  <testcase classname="s3tests_boto3.functional.test_s3" name="test_presigned_url_get_put" time="0.1">
+  <testcase classname="s3tests.functional.test_s3" name="test_cors_presigned_put_object" time="0.1">
     <failure message="failed with secret_key={sk} and Authorization: AWS4-HMAC-SHA256 Credential={ak}/20261129/us-east-1/s3/aws4_request, Signature=deadbeef">
       https://{ak}:{sk}@127.0.0.1:9443/bucket
     </failure>
@@ -393,21 +425,23 @@ class S3ConformanceRunnerTests(unittest.TestCase):
             root = Path(tmp)
             mint_dir = root / "mint"
             invoked_marker = root / "invoked-targets.txt"
+            profile = self.fixture_profile(root)
 
             for target in (*self.profile.mint_allowed_targets, *self.profile.mint_excluded_targets):
                 t_dir = mint_dir / "run" / "core" / target
                 t_dir.mkdir(parents=True, exist_ok=True)
                 run_sh = t_dir / "run.sh"
                 function = {
-                    "aws-sdk-java": "MultipartUpload",
-                    "awscli": "s3api_copy_object",
-                    "s3cmd": "sync_roundtrip",
-                }.get(target, "PutObject")
+                    "aws-sdk-java-v2": "S3Client.createBucket",
+                    "awscli": "make_bucket",
+                    "s3cmd": "test_sync_list_objects",
+                }.get(target, "testBasicObjectOperations")
                 run_sh.write_text(
                     "#!/usr/bin/env bash\n"
                     "set -euo pipefail\n"
+                    'test "$#" -eq 2 && test -f run.sh && test "${SERVER_REGION}" = us-east-1\n'
                     f"echo '{target}' >> '{invoked_marker}'\n"
-                    "cat > \"${MINT_LOG_DIR}/log.json\" <<'JSON'\n"
+                    "cat > \"$1\" <<'JSON'\n"
                     f'{{"name":"{target}:{function}","function":"{function}","status":"PASS","duration":5}}\n'
                     "JSON\n",
                     encoding="utf-8",
@@ -417,7 +451,7 @@ class S3ConformanceRunnerTests(unittest.TestCase):
             out_dir = root / "mint-out"
             exit_code, summary = run_conformance(
                 mode=SUITE_MINT,
-                profile_path=DEFAULT_PROFILE_PATH,
+                profile_path=profile,
                 endpoint="https://127.0.0.1:9000",
                 access_key="mintak123",
                 secret_key="mintsecret456",
@@ -438,7 +472,7 @@ class S3ConformanceRunnerTests(unittest.TestCase):
             for script, failure in (('exit 2\n', 'exited 2'), ('exit 0\n', 'produced no test results')):
                 with self.subTest(failure=failure):
                     runner.write_text(script, encoding="utf-8")
-                    exit_code, summary = run_conformance(mode=SUITE_MINT, profile_path=DEFAULT_PROFILE_PATH,
+                    exit_code, summary = run_conformance(mode=SUITE_MINT, profile_path=profile,
                                                          mint_dir=mint_dir, output_dir=out_dir)
                     self.assertEqual(exit_code, 1)
                     self.assertIn(failure, summary["execution_errors"][0])

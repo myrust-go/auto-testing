@@ -23,7 +23,7 @@
 
 ### 1.2 MinIO `mint` 允许与排除的目标矩阵
 - **允许执行的标准 AWS S3 SDK / CLI 目标**：
-  `aws-sdk-go`、`aws-sdk-java`、`aws-sdk-php`、`aws-sdk-ruby`、`awscli`、`s3cmd`
+  `aws-sdk-go-v2`、`aws-sdk-java-v2`、`aws-sdk-php`、`aws-sdk-ruby`、`awscli`、`s3cmd`
 - **排除的 MinIO / KES 私有目标与扩展**：
   `mc`（含 `mc admin` 私有管理命令）、`kes`、`minio-go-kes`、`minio-js-admin`、`iam-minio`、`sts-ldap`，以及依赖 `x-minio-*` 私有扩展头的用例。
 
@@ -81,6 +81,9 @@ python3 -B scripts/s3_conformance_runner.py \
 ```
 
 ### 4.2 针对运行中的 RustFS 执行 `s3-tests` 或 `mint`
+
+Use a disposable RustFS endpoint. The default profile requires Ceph `s3-tests` at `5522d1c351f75bc00ae0f64f742f3f095f5939d9` and MinIO Mint at `12559d50625b722d11fd798ae8ac2fb204e66dd1`. Install the pinned Ceph checkout's Python requirements. Prepare the pinned Mint checkout with its SDK executables, language runtimes, and test data, and preserve its Git metadata. Run Mint in its `/mint` runtime layout because some of its target scripts use absolute paths. The runner invokes each selected target's `run.sh` with separate log and error paths. An offline run can instead read pytest JUnit XML and Mint JSONL using `--junit-xml` and `--mint-jsonl`.
+
 ```bash
 python3 -B scripts/s3_conformance_runner.py \
   --mode all \
@@ -90,7 +93,7 @@ python3 -B scripts/s3_conformance_runner.py \
   --tls-ca-bundle /path/to/ca.crt \
   --profile configs/s3-conformance-rustfs-profile.json \
   --s3-tests-dir /opt/s3-tests \
-  --mint-dir /opt/mint \
+  --mint-dir /mint \
   --output-dir /tmp/rustfs-conformance-results
 ```
 
