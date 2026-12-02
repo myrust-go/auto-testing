@@ -162,28 +162,36 @@ fn evaluate_gate(policy: &GatePolicy, scenarios: &[ScenarioRunResult]) -> GateEv
                 ));
             }
             if st.concurrency <= policy.safe_concurrency_ceiling && attempts > 0 {
-                let ordinary_errors: u64 = evidence
-                    .operations
-                    .values()
-                    .map(|op| op.transport + op.unexpected_response)
-                    .sum();
-                let failures = ordinary_errors
-                    + evidence
-                        .operations
-                        .values()
-                        .map(|op| op.unavailable())
-                        .sum::<u64>();
+                let mut ordinary_errors = 0;
+                let mut failures = 0;
+                for (name, op) in &evidence.operations {
+                    let unexpected = op.transport + op.unexpected_response;
+                    let unavailable = op.unavailable();
+                    failures += unexpected + unavailable;
+                    ordinary_errors += unexpected;
+                    if sc.scenario == "hot-key-contention" {
+                        // This workload writes the same fixed set of keys. Only the server's exact
+                        // namespace lock timeout on its writes qualifies for the contention budget.
+                        let contention = if matches!(name.as_str(), "PutObject" | "DeleteObject") {
+                            op.service_unavailable
+                                .get("namespace_lock_timeout")
+                                .copied()
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        ordinary_errors += unavailable - contention;
+                    }
+                }
                 let rate_limit = policy
                     .scenario_max_503_rate
                     .get(&sc.scenario)
                     .copied()
                     .unwrap_or(policy.max_safe_step_503_rate);
-                // The scenario-specific allowance covers expected 503 contention only. An unrelated
-                // timeout or unexpected HTTP response still uses the ordinary safe-step budget.
                 if ordinary_errors as f64 / attempts as f64 > policy.max_safe_step_503_rate
                     || failures as f64 / attempts as f64 > rate_limit
                 {
-                    violations.push(format!("{label}: {failures}/{attempts} first-attempt failures (limit {:.3}%), including {ordinary_errors} transport or unexpected responses (limit {:.3}%)", rate_limit * 100.0, policy.max_safe_step_503_rate * 100.0));
+                    violations.push(format!("{label}: {failures}/{attempts} first-attempt failures (limit {:.3}%), including {ordinary_errors} failures subject to the ordinary budget (limit {:.3}%)", rate_limit * 100.0, policy.max_safe_step_503_rate * 100.0));
                 }
             }
         }
@@ -725,6 +733,78 @@ mod gate_tests {
             !evaluate_gate(
                 &GatePolicy::default(),
                 &[scenario("mixed", 128, evidence(rare))]
+            )
+            .passed
+        );
+    }
+
+    #[test]
+    fn hot_key_allowance_covers_only_attributed_lock_timeouts_on_hot_writes() {
+        let policy = GatePolicy {
+            max_safe_step_503_rate: 0.002,
+            ..Default::default()
+        };
+        for (operation, cause, allowed) in [
+            ("PutObject", "namespace_lock_timeout", true),
+            ("DeleteObject", "namespace_lock_timeout", true),
+            ("GetObject", "namespace_lock_timeout", false),
+            ("PutObject", "storage_write_quorum", false),
+            ("PutObject", "namespace_lock_unavailable", false),
+            ("PutObject", "service_unavailable_other", false),
+            ("PutObject", "service_unavailable_5s_timeout_cliff", false),
+        ] {
+            let counts = OperationAttempts {
+                success: 760,
+                service_unavailable: BTreeMap::from([(cause.into(), 240)]),
+                ..Default::default()
+            };
+            let sample = FirstAttempts {
+                operations: BTreeMap::from([(operation.into(), counts)]),
+                ..Default::default()
+            };
+            assert_eq!(
+                evaluate_gate(&policy, &[scenario("hot-key-contention", 128, sample)]).passed,
+                allowed,
+                "{operation}/{cause}"
+            );
+        }
+        // Exercise each ceiling independently, including exactly at both limits.
+        for (lock_timeouts, quorum_failures, allowed) in
+            [(248, 0, true), (249, 0, false), (240, 1, false)]
+        {
+            let counts = OperationAttempts {
+                success: 1000 - lock_timeouts - quorum_failures - 2,
+                transport: 1,
+                unexpected_response: 1,
+                service_unavailable: BTreeMap::from([
+                    ("namespace_lock_timeout".into(), lock_timeouts),
+                    ("storage_write_quorum".into(), quorum_failures),
+                ]),
+                ..Default::default()
+            };
+            assert_eq!(
+                evaluate_gate(
+                    &policy,
+                    &[scenario("hot-key-contention", 128, evidence(counts))]
+                )
+                .passed,
+                allowed
+            );
+        }
+        // User-configured overrides for other scenarios keep their original 503 semantics.
+        let policy = GatePolicy {
+            scenario_max_503_rate: BTreeMap::from([("multipart-blitz".into(), 0.25)]),
+            ..policy
+        };
+        let counts = OperationAttempts {
+            success: 760,
+            service_unavailable: BTreeMap::from([("foreground_write_admission".into(), 240)]),
+            ..Default::default()
+        };
+        assert!(
+            evaluate_gate(
+                &policy,
+                &[scenario("multipart-blitz", 128, evidence(counts))]
             )
             .passed
         );
