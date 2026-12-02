@@ -11,6 +11,7 @@ max_false_readiness_503_count = 0
 require_subcause_header = false
 
 [gate_policy.scenario_max_503_rate]
+# Only explicit namespace lock timeouts on hot writes qualify for this extra allowance.
 hot-key-contention = 0.25
 
 [[scenarios]]
