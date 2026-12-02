@@ -478,5 +478,103 @@ class S3ConformanceRunnerTests(unittest.TestCase):
                     self.assertIn(failure, summary["execution_errors"][0])
 
 
+    def test_mint_preserves_cases_from_failed_targets_and_continues(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mint_dir = root / "mint"
+            out = root / "out"
+            out.mkdir()
+            artifact = out / "mint-results.jsonl"
+            artifact.write_text('{"name": "stale"}\n', encoding="utf-8")
+            access = "mint-example-access"
+            secret = 'mint-example-secret"quote'
+
+            def target(name: str, script: str) -> None:
+                runner = mint_dir / "run" / "core" / name / "run.sh"
+                runner.parent.mkdir(parents=True)
+                runner.write_text(script, encoding="utf-8")
+
+            passing = {"name": "aws-sdk-go-v2", "function": "testBasicObjectOperations", "status": "PASS"}
+            failing = {
+                "name": "aws-sdk-go-v2", "function": "PresignedPut", "status": "FAIL",
+                "error": f"rejected request with {secret}",
+            }
+            target(
+                "aws-sdk-go-v2",
+                f'cat > "$1" <<JSON\n{json.dumps(passing)}\n{json.dumps(failing)}\nJSON\n'
+                'printf "connection closed for %s\\n" "$ACCESS_KEY" > "$2"\nexit 7\n',
+            )
+            target("aws-sdk-java-v2", 'printf "startup exited for %s\\n" "$ACCESS_KEY" > "$2"\nexit 0\n')
+            target(
+                "aws-sdk-ruby",
+                'cat <<JSON\n{"name":"aws-sdk-ruby","function":"GetObject","status":"PASS"}\nJSON\n',
+            )
+            target(
+                "awscli",
+                'cat > "$1" <<JSON\n[1,2]\n{"name":"awscli","function":"make_bucket","status":"PASS"}\nJSON\n',
+            )
+            target(
+                "s3cmd",
+                'cat > "$1" <<JSON\n{"name":"s3cmd","function":"test_sync_list_objects","status":"PASS"}\nJSON\n',
+            )
+
+            exit_code, summary = run_conformance(
+                mode=SUITE_MINT,
+                profile_path=self.fixture_profile(root),
+                access_key=access,
+                secret_key=secret,
+                mint_dir=mint_dir,
+                output_dir=out,
+            )
+
+            self.assertEqual(exit_code, 1)
+            self.assertFalse(summary["gate_passed"])
+            errors = "\n".join(summary["execution_errors"])
+            self.assertIn("'aws-sdk-go-v2' exited 7: connection closed for <REDACTED>", errors)
+            self.assertIn("'aws-sdk-java-v2' produced no test results: startup exited for <REDACTED>", errors)
+            self.assertIn("runner not found for 'aws-sdk-php'", errors)
+            self.assertIn("'awscli' produced an invalid JSON result on line 1", errors)
+
+            cases = {case["case_id"]: case for case in summary["cases"]}
+            self.assertEqual(cases["aws-sdk-go-v2::testBasicObjectOperations"]["category"], CATEGORY_PASS)
+            self.assertEqual(cases["aws-sdk-go-v2::PresignedPut"]["category"], CATEGORY_FAIL)
+            self.assertIn("aws-sdk-ruby::GetObject", cases)
+            self.assertIn("awscli::make_bucket", cases)
+            self.assertIn("s3cmd::test_sync_list_objects", cases)
+            self.assertEqual(len(parse_mint_jsonl(artifact)), 5)
+            for path in (artifact, out / "conformance-summary.json", out / "conformance-report.md"):
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn(access, text)
+                self.assertNotIn(secret, text)
+                self.assertNotIn(json.dumps(secret)[1:-1], text)
+                self.assertNotIn("stale", text)
+
+    def test_mint_nonzero_with_only_passing_cases_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile_path = self.fixture_profile(root)
+            profile = json.loads(profile_path.read_text())
+            profile[SUITE_MINT]["allowed_targets"] = ["s3cmd"]
+            profile["baseline"]["passing_baseline_cases"] = ["s3cmd::test_sync_list_objects"]
+            profile_path.write_text(json.dumps(profile), encoding="utf-8")
+            runner = root / "mint" / "run" / "core" / "s3cmd" / "run.sh"
+            runner.parent.mkdir(parents=True)
+            runner.write_text(
+                'cat > "$1" <<JSON\n{"name":"s3cmd","function":"test_sync_list_objects","status":"PASS"}\nJSON\n'
+                "exit 2\n",
+                encoding="utf-8",
+            )
+            exit_code, summary = run_conformance(
+                mode=SUITE_MINT,
+                profile_path=profile_path,
+                mint_dir=root / "mint",
+                output_dir=root / "out",
+            )
+            self.assertEqual(exit_code, 1)
+            self.assertEqual(summary["counts"][CATEGORY_PASS], 1)
+            self.assertEqual(summary["missing_baseline_cases"], [])
+            self.assertIn("'s3cmd' exited 2", summary["execution_errors"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

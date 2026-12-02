@@ -82,7 +82,7 @@ python3 -B scripts/s3_conformance_runner.py \
 
 ### 4.2 针对运行中的 RustFS 执行 `s3-tests` 或 `mint`
 
-Use a disposable RustFS endpoint. The default profile requires Ceph `s3-tests` at `5522d1c351f75bc00ae0f64f742f3f095f5939d9` and MinIO Mint at `12559d50625b722d11fd798ae8ac2fb204e66dd1`. Install the pinned Ceph checkout's Python requirements. Prepare the pinned Mint checkout with its SDK executables, language runtimes, and test data, and preserve its Git metadata. Run Mint in its `/mint` runtime layout because some of its target scripts use absolute paths. The runner invokes each selected target's `run.sh` with separate log and error paths. An offline run can instead read pytest JUnit XML and Mint JSONL using `--junit-xml` and `--mint-jsonl`.
+Use a disposable RustFS endpoint. The default profile requires Ceph `s3-tests` at `5522d1c351f75bc00ae0f64f742f3f095f5939d9` and MinIO Mint at `12559d50625b722d11fd798ae8ac2fb204e66dd1`. Install the pinned Ceph checkout's Python requirements. Prepare the pinned Mint checkout with its SDK executables, language runtimes, and test data, and preserve its Git metadata. Run Mint in its `/mint` runtime layout because some of its target scripts use absolute paths. The runner invokes each selected target's `run.sh` with separate log and error paths. It retains case records from targets that fail, records exit and missing-result diagnostics, and proceeds to the remaining targets while keeping the overall gate failed. An offline run can instead read pytest JUnit XML and Mint JSONL using `--junit-xml` and `--mint-jsonl`.
 
 ```bash
 python3 -B scripts/s3_conformance_runner.py \

@@ -748,22 +748,22 @@ def execute_minio_mint(
     tls_ca_bundle: Path | None,
     output_dir: Path,
     secrets: Sequence[str],
-) -> list[RawCaseResult]:
-    """Execute allowed AWS S3 SDK targets inside a MinIO Mint directory."""
+) -> tuple[list[RawCaseResult], list[str]]:
+    """Execute selected targets and keep results even if a target exits early."""
+    combined_jsonl = output_dir / "mint-results.jsonl"
+    combined_jsonl.write_text("", encoding="utf-8")
     if not mint_dir.is_dir():
         raise ConformanceConfigError(f"--mint-dir does not exist: {mint_dir}")
     verify_source_revision(mint_dir, profile.mint_reference_revision, SUITE_MINT)
 
     host, port, is_secure = parse_endpoint_components(endpoint)
-    combined_jsonl = output_dir / "mint-results.jsonl"
-    collected_lines: list[str] = []
+    execution_errors: list[str] = []
 
     for target in profile.mint_allowed_targets:
         target_dir = mint_dir.resolve() / "run" / "core" / target
         if not (target_dir / "run.sh").is_file():
-            raise ConformanceConfigError(
-                f"Mint target runner not found for {target!r} under {mint_dir}"
-            )
+            execution_errors.append(f"Mint target runner not found for {target!r} under {mint_dir}")
+            continue
 
         with tempfile.TemporaryDirectory(prefix="rustfs-mint-target-") as work:
             work_dir = Path(work)
@@ -792,26 +792,58 @@ def execute_minio_mint(
                 env["SSL_CERT_FILE"] = str(tls_ca_bundle)
                 env["AWS_CA_BUNDLE"] = str(tls_ca_bundle)
 
-            completed = subprocess.run(["bash", "run.sh", str(log_file), str(error_file)], cwd=target_dir,
-                                       env=env, capture_output=True, text=True, check=False)
-            if completed.returncode != 0:
-                diagnostic = completed.stderr
-                for path in (error_file, log_file):
-                    if path.is_file() and not diagnostic.strip():
-                        diagnostic = path.read_text(encoding="utf-8", errors="replace")[-400:]
-                detail = redact_secrets(diagnostic.strip()[:400], secrets)
-                raise ConformanceConfigError(f"Mint target {target!r} exited {completed.returncode}: {detail}")
-            if log_file.is_file():
-                target_lines = [line for line in log_file.read_text(encoding="utf-8", errors="replace").splitlines()
-                                if line.strip()]
-            else:
-                target_lines = [line for line in completed.stdout.splitlines() if line.strip().startswith("{")]
-        if not target_lines:
-            raise ConformanceConfigError(f"Mint target {target!r} produced no test results")
-        collected_lines.extend(redact_secrets(line, secrets) for line in target_lines)
+            try:
+                completed = subprocess.run(
+                    ["bash", "run.sh", str(log_file), str(error_file)],
+                    cwd=target_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    check=False,
+                )
+                log_text = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else ""
+            except OSError as exc:
+                execution_errors.append(f"Mint target {target!r} could not run or read its log: {exc}")
+                continue
 
-    combined_jsonl.write_text("\n".join(collected_lines) + ("\n" if collected_lines else ""), encoding="utf-8")
-    return parse_mint_jsonl(combined_jsonl, secrets=secrets)
+            lines = log_text.splitlines() if log_text.strip() else [
+                line for line in completed.stdout.splitlines() if line.strip().startswith("{")
+            ]
+            detail = ""
+            if completed.returncode != 0 or not lines:
+                diagnostic = completed.stderr.strip()
+                if not diagnostic and error_file.is_file():
+                    try:
+                        diagnostic = error_file.read_text(encoding="utf-8", errors="replace").strip()
+                    except OSError as exc:
+                        execution_errors.append(f"Mint target {target!r} could not read its error log: {exc}")
+                # Structured log records have their own redacted case diagnostics.
+                if not diagnostic and not lines:
+                    diagnostic = completed.stdout.strip()
+                detail = redact_secrets(diagnostic, secrets)[-400:]
+            if completed.returncode != 0:
+                failure = f"Mint target {target!r} exited {completed.returncode}"
+                execution_errors.append(f"{failure}: {detail}" if detail else failure)
+        results = []
+        for line_no, line in enumerate(lines, 1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    raise ValueError("expected a JSON object")
+                results.append(json.dumps(redact_structure(record, secrets), allow_nan=False))
+            except ValueError:
+                execution_errors.append(f"Mint target {target!r} produced an invalid JSON result on line {line_no}")
+        if not results:
+            missing = f"Mint target {target!r} produced no test results"
+            execution_errors.append(f"{missing}: {detail}" if detail and completed.returncode == 0 else missing)
+            continue
+        with combined_jsonl.open("a", encoding="utf-8") as combined:
+            combined.write("\n".join(results) + "\n")
+
+    return parse_mint_jsonl(combined_jsonl, secrets=secrets), execution_errors
 
 
 def build_execution_plan(
@@ -1059,7 +1091,7 @@ def run_conformance(
             if mint_jsonl is not None:
                 raw_mint = parse_mint_jsonl(mint_jsonl, secrets=secrets)
             elif mint_dir is not None:
-                raw_mint = execute_minio_mint(
+                raw_mint, mint_errors = execute_minio_mint(
                     mint_dir=mint_dir,
                     profile=profile,
                     endpoint=endpoint,
@@ -1070,6 +1102,7 @@ def run_conformance(
                     output_dir=resolved_output,
                     secrets=secrets,
                 )
+                execution_errors.extend(f"{SUITE_MINT}: {error}" for error in mint_errors)
                 classified.extend(build_synthetic_excluded_mint_targets(profile))
             else:
                 raise ConformanceConfigError("provide --mint-dir or --mint-jsonl")
