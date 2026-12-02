@@ -129,6 +129,12 @@ Run `python3 -B -m unittest test_s3_veeam_sosapi_capacity.py` to check the respo
 
 Run `python3 scripts/s3_request_id_parity.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and boto3. The case checks the two request ID headers on a successful GET and a missing object, the ID in the error XML, and the matching HTTP completion event for each request.
 
+### AWS SDK candidate contracts
+
+The **RustFS AWS SDK Candidate Contracts** workflow runs on an isolated node from a public image pinned by SHA-256 digest. It retains the image identity, testing commit, SDK versions, and per-case results. Select `sts-presigned-post` for the STS browser upload case in [rustfs/rustfs#9730](https://github.com/rustfs/rustfs/issues/9730). Select `tables-bucket` or `vectors-bucket` for the service-specific create, get, list, and delete cases in [rustfs/rustfs#9806](https://github.com/rustfs/rustfs/issues/9806). Select the cases the candidate is expected to support. A missing or incompatible API fails its case.
+
+To exercise a disposable endpoint directly, install `scripts/validation_ilm/requirements.txt`, set `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY`, and run `python3 -B scripts/s3_sdk_regressions.py --endpoint http://127.0.0.1:9000 --case sts-presigned-post`. Use `--case all` to run the three cases independently and report every verdict.
+
 The S3 script tests run the same live case when `RUSTFS_BIN` points to a candidate binary. Without a binary, CI runs the completion matching and error response tests.
 
 ## MRF long-root refresh compatibility

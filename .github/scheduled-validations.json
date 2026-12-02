@@ -766,6 +766,26 @@
       "origin": "baseline"
     },
     {
+      "workflow": ".github/workflows/rustfs-s3-sdk-contracts.yml",
+      "name": "RustFS AWS SDK Candidate Contracts",
+      "roles": [
+        "manual"
+      ],
+      "events": [
+        "workflow_dispatch"
+      ],
+      "cadence": "event",
+      "timezone": "UTC",
+      "schedule": [],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "none",
+      "monitor_reason": "The caller selects an immutable candidate image for each isolated qualification run.",
+      "result_owner": "rustfs-s3-sdk-contracts.yml",
+      "disposition": "Execute the AWS SDK contracts on a disposable single-node candidate and retain its image identity and case results.",
+      "origin": "s3-sdk-contracts"
+    },
+    {
       "workflow": ".github/workflows/rustfs-scanner-all-in-one.yml",
       "name": "RustFS Scanner All-in-One",
       "roles": [

@@ -1,0 +1,66 @@
+name: RustFS AWS SDK Candidate Contracts
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Public RustFS candidate image pinned to a SHA-256 digest
+        required: true
+        type: string
+      case:
+        description: SDK contract to evaluate against the candidate
+        required: true
+        type: choice
+        options: [all, sts-presigned-post, tables-bucket, vectors-bucket]
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  aws-sdk-contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Install the pinned AWS SDK
+        run: python3 -m pip install -r scripts/validation_ilm/requirements.txt
+      - name: Run the selected contract against RustFS
+        env:
+          CANDIDATE_IMAGE: ${{ inputs.image }}
+          SDK_CASE: ${{ inputs.case }}
+          RUSTFS_ACCESS_KEY: sdk-fixture-admin
+          RUSTFS_SECRET_KEY: sdk-fixture-secret-local
+        run: |
+          set -euo pipefail
+          evidence_dir="${RUNNER_TEMP}/s3-sdk-evidence"
+          mkdir -p "${evidence_dir}"
+          if [[ ! "${CANDIDATE_IMAGE}" =~ ^[a-z0-9][a-zA-Z0-9./:_-]*@sha256:[0-9a-f]{64}$ ]]; then
+            echo 'The image must be pinned to a SHA-256 digest.' >&2
+            exit 1
+          fi
+          printf '%s\n' "${CANDIDATE_IMAGE}" > "${evidence_dir}/image-reference.txt"
+          git rev-parse HEAD > "${evidence_dir}/testing-commit.txt"
+          python3 -m pip freeze > "${evidence_dir}/python-packages.txt"
+          docker pull "${CANDIDATE_IMAGE}"
+          docker image inspect --format '{{.Id}}' "${CANDIDATE_IMAGE}" > "${evidence_dir}/image-id.txt"
+          trap 'docker rm -fv rustfs-sdk-candidate >/dev/null 2>&1 || true' EXIT
+          docker run -d --name rustfs-sdk-candidate -p 127.0.0.1:9000:9000 \
+            -e RUSTFS_ACCESS_KEY -e RUSTFS_SECRET_KEY -e RUSTFS_CONSOLE_ENABLE=false \
+            "${CANDIDATE_IMAGE}" >/dev/null
+          curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-max-time 60 --max-time 2 \
+            http://127.0.0.1:9000/health/ready >/dev/null
+          python3 -B scripts/s3_sdk_regressions.py --endpoint http://127.0.0.1:9000 --case "${SDK_CASE}" \
+            | tee "${evidence_dir}/results.jsonl"
+      - name: Retain candidate identity and SDK results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rustfs-s3-sdk-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/s3-sdk-evidence
+          if-no-files-found: warn

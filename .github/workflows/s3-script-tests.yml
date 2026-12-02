@@ -14,6 +14,9 @@ on:
       - scripts/s3_conformance_runner.py
       - configs/s3-conformance-rustfs-profile.json
       - test_s3_conformance_runner.py
+      - scripts/s3_sdk_regressions.py
+      - test_s3_sdk_regressions.py
+      - .github/workflows/rustfs-s3-sdk-contracts.yml
       - scripts/performance_s3.py
       - scripts/local_rustfs.py
       - scripts/heal_timeout_followup.py
@@ -50,6 +53,9 @@ on:
       - scripts/s3_conformance_runner.py
       - configs/s3-conformance-rustfs-profile.json
       - test_s3_conformance_runner.py
+      - scripts/s3_sdk_regressions.py
+      - test_s3_sdk_regressions.py
+      - .github/workflows/rustfs-s3-sdk-contracts.yml
       - scripts/performance_s3.py
       - scripts/local_rustfs.py
       - scripts/heal_timeout_followup.py
@@ -93,6 +99,6 @@ jobs:
       - name: Test standalone S3 probe oracles
         run: python3 -B -m unittest test_heal_timeout_followup.py test_mrf_long_root_refresh.py test_scanner_prefix_usage_invalidation.py test_s3_request_id_parity.py test_s3_upload_part_timeout.py test_s3_veeam_sosapi_capacity.py
       - name: Test conformance evidence and release verdicts without a cluster
-        run: python3 -B -m unittest test_s3_conformance_runner.py
+        run: python3 -B -m unittest test_s3_conformance_runner.py test_s3_sdk_regressions.py
       - name: Test validation S3 round trip without a cluster
         run: bash test_validation_s3_basic.sh
