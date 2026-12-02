@@ -70,6 +70,15 @@ async fn execute_suite(args: RunArgs, enforce_gate_exit: bool) -> Result<ExitCod
     }
 
     if !args.scenarios.is_empty() {
+        for requested in &args.scenarios {
+            if !profile.scenarios.iter().any(|sc| sc.kind == *requested) {
+                return Err(anyhow!(
+                    "scenario `{}` is not defined in profile `{}`",
+                    requested.as_str(),
+                    profile.profile_name
+                ));
+            }
+        }
         for sc in &mut profile.scenarios {
             sc.enabled = args.scenarios.contains(&sc.kind);
         }

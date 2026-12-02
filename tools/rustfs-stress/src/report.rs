@@ -1,4 +1,4 @@
-use crate::config::GatePolicy;
+use crate::config::{GatePolicy, ScenarioKind};
 use crate::dissector::Dissected503Event;
 use crate::telemetry::AdminSpikeEvidence;
 use crate::workloads::ScenarioRunResult;
@@ -124,6 +124,28 @@ fn evaluate_gate(
     }
 
     for sc in scenarios {
+        if let Some(reason) = &sc.skipped_reason {
+            violations.push(format!(
+                "Scenario `{}` was not executed: {reason}",
+                sc.scenario
+            ));
+            continue;
+        }
+        if sc.scenario == ScenarioKind::ReadinessRecovery.as_str() {
+            if sc.steps.is_empty() {
+                violations
+                    .push("Scenario `readiness-recovery` has no execution evidence".to_string());
+            }
+            for step in &sc.steps {
+                let evidence = step.readiness_recovery.as_ref();
+                if evidence.is_none_or(|observed| !observed.is_complete()) {
+                    violations.push(format!(
+                        "Scenario `readiness-recovery` at c={} requires a verified restart, an acknowledged write after readiness returned 200, and cluster recovery (evidence: {:?})",
+                        step.concurrency, evidence
+                    ));
+                }
+            }
+        }
         let allowed_rate = policy
             .scenario_max_503_rate
             .get(&sc.scenario)

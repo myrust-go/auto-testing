@@ -1,5 +1,5 @@
 use crate::client::{RawS3Response, ZeroRetryS3Client};
-use crate::cluster::SpawnedLocalCluster;
+use crate::cluster::{RestartEvidence, SpawnedLocalCluster};
 use crate::config::{ScenarioConfig, ScenarioKind};
 use crate::dissector::{Dissected503Event, LatencySummary, LatencyTracker, dissect_response};
 use crate::signer::PrehashedPayload;
@@ -36,6 +36,27 @@ pub struct StepMetrics {
     pub ok_latency: LatencySummary,
     pub err_503_latency: LatencySummary,
     pub otlp_metric_deltas: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness_recovery: Option<ReadinessRecoveryEvidence>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ReadinessRecoveryEvidence {
+    pub restart: Option<RestartEvidence>,
+    pub health_200_probes: u64,
+    pub acknowledged_write_probes: u64,
+    pub all_nodes_ready: bool,
+    pub failure: Option<String>,
+}
+
+impl ReadinessRecoveryEvidence {
+    pub fn is_complete(&self) -> bool {
+        self.restart.is_some()
+            && self.health_200_probes > 0
+            && self.acknowledged_write_probes > 0
+            && self.all_nodes_ready
+            && self.failure.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +68,8 @@ pub struct ScenarioRunResult {
     pub total_requests: u64,
     pub total_503: u64,
     pub total_500: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
     pub steps: Vec<StepMetrics>,
 }
 
@@ -200,6 +223,26 @@ pub async fn execute_scenario(
     sdk_retry_shadow: bool,
     all_503_events_out: &mut Vec<Dissected503Event>,
 ) -> Result<ScenarioRunResult> {
+    if cfg.kind == ScenarioKind::ReadinessRecovery
+        && local_cluster
+            .as_ref()
+            .is_none_or(|cluster| cluster.node_count() < 4)
+    {
+        return Ok(ScenarioRunResult {
+            scenario: cfg.kind.as_str().to_string(),
+            description: cfg.kind.description().to_string(),
+            first_503_concurrency_knee: None,
+            max_zero_503_concurrency: None,
+            total_requests: 0,
+            total_503: 0,
+            total_500: 0,
+            skipped_reason: Some(
+                "requires a managed restart adapter and at least four nodes".to_string(),
+            ),
+            steps: Vec::new(),
+        });
+    }
+
     let bucket = format!(
         "stress-{}-{}",
         cfg.kind.as_str(),
@@ -269,51 +312,19 @@ pub async fn execute_scenario(
             }));
         }
 
-        if cfg.kind == ScenarioKind::ReadinessRecovery {
-            if let Some(cluster) = local_cluster.as_deref_mut()
-                && cluster.node_count() >= 4
-            {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let restart_idx = 2;
-                if cluster
-                    .restart_node(restart_idx, Duration::from_millis(800))
-                    .await
-                    .is_ok()
-                {
-                    // Immediately probe `/minio/health/cluster` on surviving & restarted nodes, and if 200 OK, issue immediate PutObject!
-                    let probe_deadline = Instant::now() + Duration::from_secs(5);
-                    while Instant::now() < probe_deadline {
-                        if let Ok(h) = client
-                            .send_unsigned_get(restart_idx, "/minio/health/cluster")
-                            .await
-                            && h.status == http::StatusCode::OK
-                        {
-                            let probe_key =
-                                format!("readiness-probe/{}", uuid::Uuid::new_v4().simple());
-                            let put_res = client
-                                .put_object_pinned(
-                                    &bucket,
-                                    &probe_key,
-                                    &payloads.small,
-                                    restart_idx,
-                                )
-                                .await;
-                            collector.record_response(put_res, true);
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                    let _ = cluster.wait_all_nodes_ready(Duration::from_secs(30)).await;
-                }
-                let remaining = step_duration.saturating_sub(step_started.elapsed());
-                if !remaining.is_zero() {
-                    tokio::time::sleep(remaining).await;
-                }
-            } else {
-                tokio::time::sleep(step_duration).await;
-            }
+        let readiness_recovery = if cfg.kind == ScenarioKind::ReadinessRecovery {
+            let cluster = local_cluster
+                .as_deref_mut()
+                .expect("verified restart adapter");
+            let evidence =
+                exercise_readiness_recovery(cluster, client, &bucket, &payloads.small, &collector)
+                    .await;
+            tokio::time::sleep(step_duration.saturating_sub(step_started.elapsed())).await;
+            Some(evidence)
         } else {
             tokio::time::sleep(step_duration).await;
-        }
+            None
+        };
 
         stop.store(true, Ordering::Relaxed);
         for h in handles {
@@ -376,6 +387,7 @@ pub async fn execute_scenario(
             ok_latency: ok_lat,
             err_503_latency: err_lat,
             otlp_metric_deltas: otlp_deltas,
+            readiness_recovery,
         };
         eprintln!(
             "[rustfs-stress] {} c={} -> reqs={} qps={:.1} 503={} ({:.2}%) p99_ok={:.1}ms causes={:?}",
@@ -403,8 +415,56 @@ pub async fn execute_scenario(
         total_requests,
         total_503,
         total_500,
+        skipped_reason: None,
         steps: steps_out,
     })
+}
+
+async fn exercise_readiness_recovery(
+    cluster: &mut SpawnedLocalCluster,
+    client: &ZeroRetryS3Client,
+    bucket: &str,
+    payload: &PrehashedPayload,
+    collector: &SharedStepCollector,
+) -> ReadinessRecoveryEvidence {
+    let mut evidence = ReadinessRecoveryEvidence::default();
+    let restart_idx = 2;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    match cluster
+        .restart_node(restart_idx, Duration::from_millis(800))
+        .await
+    {
+        Ok(restart) => evidence.restart = Some(restart),
+        Err(err) => {
+            evidence.failure = Some(format!("restart was not observed: {err:#}"));
+            return evidence;
+        }
+    }
+
+    let probe_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < probe_deadline {
+        if let Ok(health) = client
+            .send_unsigned_get(restart_idx, "/minio/health/cluster")
+            .await
+            && health.status == http::StatusCode::OK
+        {
+            evidence.health_200_probes += 1;
+            let key = format!("readiness-probe/{}", uuid::Uuid::new_v4().simple());
+            let response = client
+                .put_object_pinned(bucket, &key, payload, restart_idx)
+                .await;
+            let acknowledged = response.as_ref().is_ok_and(|resp| resp.status.is_success());
+            if !collector.record_response(response, true) && acknowledged {
+                evidence.acknowledged_write_probes += 1;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    match cluster.wait_all_nodes_ready(Duration::from_secs(30)).await {
+        Ok(()) => evidence.all_nodes_ready = true,
+        Err(err) => evidence.failure = Some(format!("cluster did not recover: {err:#}")),
+    }
+    evidence
 }
 
 async fn seed_bucket(

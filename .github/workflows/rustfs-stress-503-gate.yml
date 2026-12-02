@@ -12,7 +12,7 @@ on:
         required: false
         default: "main"
       external_endpoints:
-        description: "Optional external cluster endpoints (comma-separated); leave empty for 4x4 spawn-local"
+        description: "External endpoints for load diagnostics (no managed restart). Leave empty to verify readiness recovery on 4x4 spawn-local."
         required: false
         default: ""
   pull_request:

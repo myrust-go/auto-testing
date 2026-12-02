@@ -1,11 +1,20 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
+use serde::{Deserialize, Serialize};
 use std::fs::File;
+use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::net::TcpStream;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestartEvidence {
+    pub endpoint: String,
+    pub previous_pid: u32,
+    pub restarted_pid: u32,
+}
 
 pub struct SpawnedLocalCluster {
     _temp_dir: TempDir,
@@ -109,13 +118,53 @@ impl SpawnedLocalCluster {
         self.nodes.len()
     }
 
-    pub async fn restart_node(&mut self, node_idx: usize, down_pause: Duration) -> Result<()> {
-        self.stop_node_process(node_idx);
+    pub async fn restart_node(
+        &mut self,
+        node_idx: usize,
+        down_pause: Duration,
+    ) -> Result<RestartEvidence> {
+        let slot = &mut self.nodes[node_idx];
+        let child = slot.child.as_mut().context("node has no managed process")?;
+        ensure!(
+            child.try_wait()?.is_none(),
+            "node exited before the restart"
+        );
+        let previous_pid = child.id();
+        child
+            .kill()
+            .context("terminate the previous node process")?;
+        child
+            .wait()
+            .context("wait for the previous node process to exit")?;
+        slot.child = None;
+
         tokio::time::sleep(down_pause).await;
+        let address = slot.address.clone();
+        let offline_probe = TcpStream::connect(&address).await;
+        ensure!(
+            matches!(&offline_probe, Err(err) if err.kind() == ErrorKind::ConnectionRefused),
+            "endpoint {address} did not refuse connections after its process stopped: {offline_probe:?}"
+        );
+
         self.spawn_node_process(node_idx)?;
-        // Return as soon as TCP accepts so the caller can immediately probe `/minio/health/cluster` vs `PutObject`!
+        // Probe the readiness transition as soon as the new process accepts TCP.
         self.wait_node_tcp_accept(node_idx, Duration::from_secs(20))
-            .await
+            .await?;
+        let child = self.nodes[node_idx]
+            .child
+            .as_mut()
+            .context("missing restarted process")?;
+        let restarted_pid = child.id();
+        ensure!(
+            previous_pid != restarted_pid && child.try_wait()?.is_none(),
+            "endpoint {address} has no live replacement process"
+        );
+
+        Ok(RestartEvidence {
+            endpoint: format!("http://{address}"),
+            previous_pid,
+            restarted_pid,
+        })
     }
 
     pub async fn wait_all_nodes_ready(&self, timeout: Duration) -> Result<()> {
