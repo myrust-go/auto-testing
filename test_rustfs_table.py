@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Check that table-suite privileged commands are decided on the remote host."""
 
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 
 from scripts.prepare_table_smoke import prepare, validate
@@ -15,6 +17,35 @@ ROOT = Path(__file__).resolve().parent
 
 
 class TableRemotePrivilegeTests(unittest.TestCase):
+    def test_rest_signer_uses_the_suite_credentials_and_region(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                auth = self.headers.get("Authorization", "")
+                matches = "Credential=table-fixture/" in auth and "/ap-south-1/s3/aws4_request" in auth
+                self.send_response(204 if matches else 403)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                script = f'''source "{ROOT / 'rustfs-table-test.sh'}"
+unset RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY RUSTFS_REGION
+ACCESS_KEY=table-fixture SECRET_KEY=fixture-secret REGION=ap-south-1
+API_ENDPOINT=http://127.0.0.1:{server.server_port}
+signed_rest GET /iceberg/v1/config
+'''
+                result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10,
+                                        env={**os.environ, "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"})
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "204")
+
     def test_dry_run_performs_no_remote_or_bucket_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -128,8 +159,8 @@ test_tbl102
         self.assertNotEqual(tbl102_500.returncode, 0)
 
         # TBL-105: sends valid commit first (200), then rejects 500 on bogus token, accepts 409
-        for conflict_code, expect_ok in (("500", False), ("409", True)):
-            with self.subTest(conflict_code=conflict_code), tempfile.TemporaryDirectory() as td:
+        for conflict_code, loaded, expect_ok in (("500", "m2", False), ("400", "m2", False), ("409", "m", False), ("409", "m2", True)):
+            with self.subTest(conflict_code=conflict_code, loaded=loaded), tempfile.TemporaryDirectory() as td:
                 calls = Path(td) / "calls"
                 res = subprocess.run(
                     ["bash", "-c", f'''source "{ROOT / 'rustfs-table-test.sh'}"
@@ -138,8 +169,9 @@ signed_rest() {{
   if [[ "$2" == */namespaces ]]; then printf '200\\n{{}}'
   elif [[ "$2" == */tables ]]; then printf '200\\n{{"metadata-location":"s3://b/m.json","version-token":"tok1","metadata":{{"table-uuid":"u-1"}}}}'
   elif [[ "$1" == POST && "$2" == */tables/cas ]]; then
-    if [[ "${{3:-}}" == *"bogus-token-000"* ]]; then printf '{conflict_code}\\n{{"error":"CommitFailedException conflict"}}'
+    if [[ "${{3:-}}" == *"bogus-token-000"* ]]; then printf '{conflict_code}\\n{{"error":{{"type":"CommitFailedException"}}}}'
     else printf '200\\n{{"metadata-location":"s3://b/m2.json"}}'; fi
+  elif [[ "$1" == GET && "$2" == */tables/cas ]]; then printf '200\\n{{"metadata-location":"s3://b/{loaded}.json"}}'
   else printf '204\\n'; fi
 }}
 test_tbl105
@@ -150,8 +182,14 @@ test_tbl105
                     self.assertNotEqual(res.returncode, 0)
                 post_commits = [line for line in calls.read_text().splitlines() if line.startswith("POST ") and "/tables/cas " in line]
                 self.assertEqual(len(post_commits), 2)
-                self.assertIn("tok1", post_commits[0])
-                self.assertIn("bogus-token-000", post_commits[1])
+                valid = json.loads(post_commits[0].split(" ", 2)[2])
+                wrong = json.loads(post_commits[1].split(" ", 2)[2])
+                self.assertEqual(valid["requirements"], [{"type": "assert-table-uuid", "uuid": "u-1"}])
+                self.assertEqual(valid["expected-version-token"], "tok1")
+                self.assertEqual(wrong["identifier"], valid["identifier"])
+                self.assertEqual(wrong["expected-version-token"], "bogus-token-000")
+                self.assertEqual(wrong["expected-metadata-location"], "s3://b/m2.json")
+                self.assertEqual(wrong["new-metadata-location"], "s3://b/m.json")
 
         # TBL-106: 500 on unauthenticated config must fail
         tbl106_500 = subprocess.run(
